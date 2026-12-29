@@ -1,8 +1,9 @@
 [package]
 name = "ai-writer-tauri"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "砚台 · Inkwell Studio — 本地优先 AI 长篇小说写作桌面应用"
+authors = ["yearhe9900"]
+license = "GPL-3.0"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
