@@ -32,14 +32,16 @@ pub fn is_local_or_lan_url(raw_url: &str) -> bool {
 }
 
 /// 构造 HTTP 客户端：对本机 / 局域网端点自动直连，对公网按用户代理配置走 HTTP / SOCKS5。
+/// `timeout_secs == 0` 表示流式模式不设总时长硬上限，仅保留连接超时并由调用方控制单包空闲超时。
 pub fn build_http_client(
     target_url: &str,
     proxy: &ProxyConfig,
     timeout_secs: u64,
 ) -> AppResult<Client> {
-    let mut builder = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(15));
+    let mut builder = Client::builder().connect_timeout(Duration::from_secs(30));
+    if timeout_secs > 0 {
+        builder = builder.timeout(Duration::from_secs(timeout_secs));
+    }
 
     if proxy.enabled && !is_local_or_lan_url(target_url) {
         let host = proxy.host.trim();

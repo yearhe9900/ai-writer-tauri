@@ -54,6 +54,7 @@ const ZH = {
   tabPrompts: '提示词模板',
   tabProxy: '网络代理',
   tabAppearance: '外观与策略',
+  tabAbout: '关于',
 } as const;
 
 export type I18nKey = keyof typeof ZH;
@@ -107,6 +108,7 @@ const EN: Record<I18nKey, string> = {
   tabPrompts: 'Prompt Templates',
   tabProxy: 'Proxy',
   tabAppearance: 'Appearance',
+  tabAbout: 'About',
 };
 
 const JA: Record<I18nKey, string> = {
@@ -158,6 +160,7 @@ const JA: Record<I18nKey, string> = {
   tabPrompts: 'プロンプト管理',
   tabProxy: 'プロキシ',
   tabAppearance: '外観と方針',
+  tabAbout: 'このアプリについて',
 };
 
 const DICT: Record<UiLocale, Record<I18nKey, string>> = {

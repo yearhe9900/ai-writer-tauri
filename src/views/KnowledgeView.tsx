@@ -210,6 +210,7 @@ export function KnowledgeView({ book }: Props) {
   // 支持 ⌘S / Ctrl+S 保存当前创作资料
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (useAppStore.getState().settingsOpen) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         if (rightMode === 'doc' && activeDoc?.materialRole === 'author-material' && isDirty) {
           e.preventDefault();

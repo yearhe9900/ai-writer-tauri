@@ -61,6 +61,8 @@ export default function App() {
     activeStage,
     setStage,
     settings,
+    settingsOpen,
+    setSettingsOpen,
     setCommandOpen,
     toggleAssistant,
     bootstrapDesktop,
@@ -91,6 +93,9 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCommandOpen(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen(!useAppStore.getState().settingsOpen);
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
         toggleAssistant();
@@ -98,7 +103,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setCommandOpen, toggleAssistant]);
+  }, [setCommandOpen, setSettingsOpen, toggleAssistant]);
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
@@ -135,67 +140,78 @@ export default function App() {
 
       <div className="app-body">
         <div className="app-main">
-          {activeBook ? (
-            <div className="workspace-layout">
-              <nav className="stage-rail" aria-label="创作流程">
-                <div className="rail-section-label">{t('groupPlan')}</div>
-                {NAV_ITEMS.filter((i) => i.group === 'plan').map((item) => {
-                  const count = getCount(item.key);
-                  return (
-                    <button
-                      key={item.key}
-                      className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
-                      onClick={() => setStage(item.key)}
-                    >
-                      <span className="rail-item-left">
-                        {item.icon}
-                        <span>{t(item.labelKey)}</span>
-                      </span>
-                      {count && <span className="rail-count">{count}</span>}
-                    </button>
-                  );
-                })}
+          {settingsOpen && <SettingsModal />}
+          <div
+            style={{
+              display: settingsOpen ? 'none' : 'flex',
+              flex: 1,
+              minWidth: 0,
+              minHeight: 0,
+              overflow: 'hidden',
+            }}
+          >
+            {activeBook ? (
+              <div className="workspace-layout">
+                <nav className="stage-rail" aria-label="创作流程">
+                  <div className="rail-section-label">{t('groupPlan')}</div>
+                  {NAV_ITEMS.filter((i) => i.group === 'plan').map((item) => {
+                    const count = getCount(item.key);
+                    return (
+                      <button
+                        key={item.key}
+                        className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                        onClick={() => setStage(item.key)}
+                      >
+                        <span className="rail-item-left">
+                          {item.icon}
+                          <span>{t(item.labelKey)}</span>
+                        </span>
+                        {count && <span className="rail-count">{count}</span>}
+                      </button>
+                    );
+                  })}
 
-                <div className="rail-section-label" style={{ marginTop: 10 }}>
-                  {t('groupWrite')}
-                </div>
-                {NAV_ITEMS.filter((i) => i.group === 'write').map((item) => {
-                  const count = getCount(item.key);
-                  return (
-                    <button
-                      key={item.key}
-                      className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
-                      onClick={() => setStage(item.key)}
-                    >
-                      <span className="rail-item-left">
-                        {item.icon}
-                        <span>{t(item.labelKey)}</span>
-                      </span>
-                      {count && <span className="rail-count">{count}</span>}
-                    </button>
-                  );
-                })}
-              </nav>
+                  <div className="rail-section-label" style={{ marginTop: 10 }}>
+                    {t('groupWrite')}
+                  </div>
+                  {NAV_ITEMS.filter((i) => i.group === 'write').map((item) => {
+                    const count = getCount(item.key);
+                    return (
+                      <button
+                        key={item.key}
+                        className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                        onClick={() => setStage(item.key)}
+                      >
+                        <span className="rail-item-left">
+                          {item.icon}
+                          <span>{t(item.labelKey)}</span>
+                        </span>
+                        {count && <span className="rail-count">{count}</span>}
+                      </button>
+                    );
+                  })}
+                </nav>
 
-              <main className="workspace-content">
-                {activeStage === 'setup' && <SetupView book={activeBook} />}
-                {activeStage === 'architecture' && <ArchitectureView book={activeBook} />}
-                {activeStage === 'characters' && <CharactersView book={activeBook} />}
-                {activeStage === 'threads' && <ThreadsView book={activeBook} />}
-                {activeStage === 'blueprints' && <BlueprintsView book={activeBook} />}
-                {activeStage === 'plot-tree' && <PlotTreeView book={activeBook} />}
-                {activeStage === 'chapters' && <ChaptersView book={activeBook} />}
-                {activeStage === 'knowledge' && <KnowledgeView book={activeBook} />}
-              </main>
+                <main className="workspace-content">
+                  {activeStage === 'setup' && <SetupView book={activeBook} />}
+                  {activeStage === 'architecture' && <ArchitectureView book={activeBook} />}
+                  {activeStage === 'characters' && <CharactersView book={activeBook} />}
+                  {activeStage === 'threads' && <ThreadsView book={activeBook} />}
+                  {activeStage === 'blueprints' && <BlueprintsView book={activeBook} />}
+                  {activeStage === 'plot-tree' && <PlotTreeView book={activeBook} />}
+                  {activeStage === 'chapters' && <ChaptersView book={activeBook} />}
+                  {activeStage === 'knowledge' && <KnowledgeView book={activeBook} />}
+                </main>
 
-              <TrashDrawer book={activeBook} />
-              <BlueprintRippleDialog book={activeBook} />
-              <BatchDraftModal book={activeBook} />
-              <ExportModal book={activeBook} />
-            </div>
-          ) : (
-            <LibraryView />
-          )}
+                <TrashDrawer book={activeBook} />
+                <BlueprintRippleDialog book={activeBook} />
+                <BatchDraftModal book={activeBook} />
+                <ExportModal book={activeBook} />
+              </div>
+            ) : (
+              <LibraryView />
+            )}
+          </div>
         </div>
 
         <AssistantSidebar />
@@ -203,7 +219,6 @@ export default function App() {
 
       <CoverDesignerModal />
       <RunDrawer />
-      <SettingsModal />
       <CommandPalette />
       <ConfirmDialog />
       <ToastHost />

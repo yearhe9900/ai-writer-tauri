@@ -1,6 +1,14 @@
 use crate::llm::types::{LlmMessage, LlmProtocol, ModelConfig};
 use serde_json::{json, Value};
 
+/// 单条 SSE 载荷解析结果：区分深度思考增量、正文增量与流结束标记。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SseDelta {
+    pub thinking: Option<String>,
+    pub content: Option<String>,
+    pub done: bool,
+}
+
 /// 归一化不同协议的端点 URL。
 pub fn normalize_base_url(protocol: LlmProtocol, raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -126,45 +134,109 @@ pub fn build_request_body(
     }
 }
 
-/// 从单条 SSE `data: ...` JSON 载荷中抽取增量文本（兼容四类协议）。
-pub fn extract_sse_delta(protocol: LlmProtocol, data_line: &str) -> Option<String> {
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// 从单条 SSE `data: ...` JSON 载荷中抽取思考增量与正文增量（兼容四大协议与主流推理模型）。
+pub fn extract_sse_parts(protocol: LlmProtocol, data_line: &str) -> SseDelta {
     let payload = data_line.trim();
-    if payload.is_empty() || payload == "[DONE]" {
-        return None;
+    if payload.is_empty() {
+        return SseDelta::default();
     }
-    let val: Value = serde_json::from_str(payload).ok()?;
+    if payload == "[DONE]" {
+        return SseDelta {
+            done: true,
+            ..Default::default()
+        };
+    }
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return SseDelta::default();
+    };
 
     match protocol {
-        LlmProtocol::OpenAiCompatible | LlmProtocol::Ollama => val
-            .pointer("/choices/0/delta/content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        LlmProtocol::OpenAiCompatible | LlmProtocol::Ollama => {
+            let thinking = non_empty_str(val.pointer("/choices/0/delta/reasoning_content"))
+                .or_else(|| non_empty_str(val.pointer("/choices/0/delta/reasoning")))
+                .or_else(|| non_empty_str(val.pointer("/choices/0/delta/thinking")));
+            let content = non_empty_str(val.pointer("/choices/0/delta/content"));
+            let finish = val
+                .pointer("/choices/0/finish_reason")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| !r.is_empty());
+            let done = finish && thinking.is_none() && content.is_none();
+            SseDelta {
+                thinking,
+                content,
+                done,
+            }
+        }
         LlmProtocol::OpenAiResponses => {
-            if val.get("type").and_then(|v| v.as_str()) == Some("response.output_text.delta") {
-                val.get("delta")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                None
+            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "response.output_text.delta" => SseDelta {
+                    content: non_empty_str(val.get("delta")),
+                    ..Default::default()
+                },
+                "response.reasoning_summary_text.delta" | "response.reasoning.delta" => SseDelta {
+                    thinking: non_empty_str(val.get("delta")),
+                    ..Default::default()
+                },
+                "response.completed" | "response.done" => SseDelta {
+                    done: true,
+                    ..Default::default()
+                },
+                _ => SseDelta::default(),
             }
         }
         LlmProtocol::Anthropic => {
-            if val.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
-                val.pointer("/delta/text")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                None
+            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "content_block_delta" => {
+                    let thinking = non_empty_str(val.pointer("/delta/thinking"));
+                    let content = non_empty_str(val.pointer("/delta/text"));
+                    SseDelta {
+                        thinking,
+                        content,
+                        done: false,
+                    }
+                }
+                "message_stop" => SseDelta {
+                    done: true,
+                    ..Default::default()
+                },
+                _ => SseDelta::default(),
             }
         }
-        LlmProtocol::Gemini => val
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        LlmProtocol::Gemini => {
+            let mut thinking_buf = String::new();
+            let mut content_buf = String::new();
+            if let Some(parts) = val
+                .pointer("/candidates/0/content/parts")
+                .and_then(|v| v.as_array())
+            {
+                for part in parts {
+                    if let Some(text) = non_empty_str(part.get("text")) {
+                        let is_thought = part
+                            .get("thought")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if is_thought {
+                            thinking_buf.push_str(&text);
+                        } else {
+                            content_buf.push_str(&text);
+                        }
+                    }
+                }
+            }
+            SseDelta {
+                thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                content: (!content_buf.is_empty()).then_some(content_buf),
+                done: false,
+            }
+        }
     }
 }
 
@@ -240,38 +312,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_sse_deltas_across_all_four_protocols() {
+    fn parses_sse_deltas_and_reasoning_across_all_four_protocols() {
         assert_eq!(
-            extract_sse_delta(
+            extract_sse_parts(
                 LlmProtocol::OpenAiCompatible,
                 r#"{"choices":[{"delta":{"content":"海雾"}}]}"#
             ),
-            Some("海雾".into())
+            SseDelta {
+                thinking: None,
+                content: Some("海雾".into()),
+                done: false,
+            }
         );
         assert_eq!(
-            extract_sse_delta(LlmProtocol::OpenAiCompatible, "[DONE]"),
-            None
+            extract_sse_parts(
+                LlmProtocol::OpenAiCompatible,
+                r#"{"choices":[{"delta":{"reasoning_content":"先梳理冲突"}}]}"#
+            ),
+            SseDelta {
+                thinking: Some("先梳理冲突".into()),
+                content: None,
+                done: false,
+            }
         );
+        assert!(extract_sse_parts(LlmProtocol::OpenAiCompatible, "[DONE]").done);
         assert_eq!(
-            extract_sse_delta(
+            extract_sse_parts(
                 LlmProtocol::OpenAiResponses,
                 r#"{"type":"response.output_text.delta","delta":"灯塔"}"#
-            ),
+            )
+            .content,
             Some("灯塔".into())
         );
         assert_eq!(
-            extract_sse_delta(
+            extract_sse_parts(
+                LlmProtocol::OpenAiResponses,
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"推理中"}"#
+            )
+            .thinking,
+            Some("推理中".into())
+        );
+        assert_eq!(
+            extract_sse_parts(
+                LlmProtocol::Anthropic,
+                r#"{"type":"content_block_delta","delta":{"thinking":"构思结构"}}"#
+            )
+            .thinking,
+            Some("构思结构".into())
+        );
+        assert_eq!(
+            extract_sse_parts(
                 LlmProtocol::Anthropic,
                 r#"{"type":"content_block_delta","delta":{"text":"怀表"}}"#
-            ),
+            )
+            .content,
             Some("怀表".into())
         );
         assert_eq!(
-            extract_sse_delta(
+            extract_sse_parts(
                 LlmProtocol::Gemini,
-                r#"{"candidates":[{"content":{"parts":[{"text":"潮声"}]}}]}"#
+                r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"暗线核对"},{"text":"潮声"}]}}]}"#
             ),
-            Some("潮声".into())
+            SseDelta {
+                thinking: Some("暗线核对".into()),
+                content: Some("潮声".into()),
+                done: false,
+            }
         );
     }
 

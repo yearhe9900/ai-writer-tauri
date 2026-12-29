@@ -16,6 +16,7 @@ import {
   CharacterProfile,
   CharacterProposal,
   CharacterRelation,
+  FieldCandidateItem,
   GenerationRun,
   KnowledgeDoc,
   MaterialRole,
@@ -71,7 +72,7 @@ import {
   runAssistantActions,
   splitAssistantActionBlock,
 } from '../services/assistantActions';
-import { stripThinkTags } from '../utils/thinkFilter';
+import { splitThinkContent, stripThinkTags } from '../utils/thinkFilter';
 import { extractContextWindowFromError, resolveContextWindow } from '../utils/contextWindow';
 import { classifyReviewQuotes } from '../utils/quoteAnchor';
 import { extractAndNormalizeCast, renameCharacterPreservingAliases } from '../utils/castNormalizer';
@@ -82,6 +83,7 @@ import {
   resolvePromptTemplate,
   WritingLang,
 } from '../utils/promptTemplates';
+import { splitFieldCandidateBlocks } from '../utils/fieldCandidates';
 import { translateErrorCode } from '../i18n';
 
 const STORAGE_KEY = 'inkwell-studio-state-v3';
@@ -92,6 +94,59 @@ interface PersistedSlice {
   settings: AppSettings;
   runs: GenerationRun[];
   assistantThreads?: Record<string, AssistantMessage[]>;
+}
+
+function sanitizeRestoredThreads(
+  raw: unknown,
+): Record<string, AssistantMessage[]> {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: Record<string, AssistantMessage[]> = {};
+  for (const [k, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    out[k] = list.map((item) => {
+      const msg = item as AssistantMessage;
+      if (msg && msg.status === 'streaming') {
+        return {
+          ...msg,
+          status: 'cancelled' as const,
+          content: msg.content || '（上次会话已中断）',
+        };
+      }
+      return msg;
+    });
+  }
+  return out;
+}
+
+function sanitizeRestoredRuns(runs: GenerationRun[]): GenerationRun[] {
+  return runs.map((r) =>
+    r.status === 'running'
+      ? { ...r, status: 'cancelled' as const, finishedAt: r.finishedAt ?? new Date().toISOString() }
+      : r,
+  );
+}
+
+function computeRunStreamUpdate(accumulated: string, targetChars = 2200) {
+  const split = splitThinkContent(accumulated, true);
+  const thinkingOutput = split.thinking;
+  const visible = split.visible;
+  let phase: GenerationRun['phase'] = 'connecting';
+  let progress = 8;
+  if (visible.trim().length > 0) {
+    phase = 'writing';
+    const ratio = Math.min(1, visible.length / Math.max(400, targetChars));
+    progress = Math.min(96, Math.max(36, Math.round(35 + ratio * 61)));
+  } else if (thinkingOutput.length > 0 || split.isThinkingNow) {
+    phase = 'thinking';
+    const thinkRatio = Math.min(1, thinkingOutput.length / 1200);
+    progress = Math.min(35, Math.max(10, Math.round(10 + thinkRatio * 25)));
+  }
+  return {
+    phase,
+    thinkingOutput: thinkingOutput || undefined,
+    streamOutput: visible,
+    progress,
+  };
 }
 
 function loadPersisted(): PersistedSlice {
@@ -112,11 +167,8 @@ function loadPersisted(): PersistedSlice {
             webdav: parsed.settings.webdav ?? INITIAL_SETTINGS.webdav,
             promptTemplates: parsed.settings.promptTemplates ?? {},
           },
-          runs: parsed.runs,
-          assistantThreads:
-            parsed.assistantThreads && typeof parsed.assistantThreads === 'object'
-              ? parsed.assistantThreads
-              : {},
+          runs: sanitizeRestoredRuns(parsed.runs),
+          assistantThreads: sanitizeRestoredThreads(parsed.assistantThreads),
         };
       }
     }
@@ -169,6 +221,10 @@ const unsavedMirrorTimers = new Map<string, number>();
 const unsavedBaseSnapshots = new Map<string, string>();
 let assistantAbortController: AbortController | null = null;
 let assistantNativeRunId: string | null = null;
+let assistantSessionSeq = 0;
+let assistantActiveSessionId: number | null = null;
+const assistantCancelledSessions = new Set<number>();
+let assistantDeltaFlushRaf: number | null = null;
 const lastSavedBookUpdatedAt = new Map<string, string>();
 
 function scheduleUnsavedMirror(
@@ -359,11 +415,34 @@ function buildFieldAssistantSystemPrompt(
       ? '(Currently empty)'
       : '（当前为空）';
 
+  const fieldProtocol =
+    lang === 'en'
+      ? [
+          `[Isolated Field Refinement Session]`,
+          `- Target Field: "${target.fieldLabel}"`,
+          `- Strict Boundary: Focus ONLY on drafting or polishing "${target.fieldLabel}". Do NOT emit \`\`\`inkwell-action\`\`\` blocks.`,
+          `- REQUIRED Candidate Format: Whenever you propose text to fill into "${target.fieldLabel}", wrap EACH clean, ready-to-paste candidate in a \`\`\`inkwell-field\`\`\` JSON block (keep any brief commentary outside the block):`,
+          '```inkwell-field',
+          '{"label":"Option 1","text":"Clean final text ready to paste into the field with zero meta commentary"}',
+          '```',
+          `- Auto-Apply Rule: You CANNOT directly edit the UI by saying "Done/Applied". When the author explicitly tells you to use/apply an option (e.g. "use option 1", "apply this"), you MUST output an \`\`\`inkwell-field\`\`\` block containing the COMPLETE final text and \`"apply": true\`. NEVER put chat confirmation text inside \`"text"\`.`,
+          `- Current Field Text:\n${currentSnippet}`,
+        ].join('\n')
+      : [
+          `【独立字段微调会话（不与主 AI 助手混用上下文）】`,
+          `- 目标栏位：「${target.fieldLabel}」`,
+          `- 职责边界：仅围绕「${target.fieldLabel}」补全或润色，严禁输出 \`\`\`inkwell-action\`\`\` 动作块。`,
+          `- 候选成稿协议（必须严格遵守）：每次给出可填入「${target.fieldLabel}」的文本时，**必须**把每一版纯净成稿放入独立的 \`\`\`inkwell-field\`\`\` JSON 代码块中，解释或取舍说明写在代码块外面，严禁把解释废话写进 \`text\`：`,
+          '```inkwell-field',
+          '{"label":"方案一（简练版）","text":"可直接填入栏位的纯净正文，不含标题、说明或客套话"}',
+          '```',
+          `- 自动写入协议（极其重要）：你无法仅靠口头回复“已写入”就改掉表单！当作者明确要求采用某版方案（例如说“使用方案一”“写入这版”“就按这个填”）时，你**必须**输出一个带 \`"apply": true\` 且 \`text\` 为**完整最终成稿正文**的 \`\`\`inkwell-field\`\`\` 代码块，系统会自动把 \`text\` 精准填入「${target.fieldLabel}」；严禁把“已将方案一写入……”这类提示语写进 \`text\`！`,
+          `- 该栏位当前原文：\n${currentSnippet}`,
+        ].join('\n');
+
   return [
     resolved.effectiveSystemPrompt,
-    lang === 'en'
-      ? `[Isolated Field Refinement Session]\n- Target Field: "${target.fieldLabel}"\n- This is an isolated session strictly for drafting or refining this single field. Do NOT emit inkwell-action JSON blocks.\n- Ground your output strictly in the book canon below, respect POV secret boundaries, and provide clean, directly usable text for "${target.fieldLabel}".\n- Current Field Text:\n${currentSnippet}`
-      : `【独立字段微调会话（不与主 AI 助手混用上下文）】\n- 目标栏位：「${target.fieldLabel}」\n- 职责边界：本会话仅围绕「${target.fieldLabel}」进行补全或润色，严禁输出 \`\`\`inkwell-action\`\`\` 动作块，也不要偏题修改其他栏位。\n- 输出要求：严格基于下方当前作品信息与视角防剧透边界，直接给出高质量、可一键写入「${target.fieldLabel}」的成稿文本；如作者要求多方案再分条列出。\n- 该栏位当前内容：\n${currentSnippet}`,
+    fieldProtocol,
     bookContext,
     archExtra.length ? archExtra.join('\n') : '',
   ]
@@ -702,13 +781,14 @@ async function invokeDesktopLlmStream(params: {
 
 export interface AssistantFieldTarget {
   threadKey: string;
-  mode: 'field' | 'blueprint-check' | 'knowledge-qa';
+  mode: 'field' | 'blueprint-check' | 'knowledge-qa' | 'run-monitor';
   fieldLabel: string;
   currentText: string;
   draftPrompt: string;
   onApply?: (nextText: string) => void;
   allowActions?: boolean;
   focusChapterNumber?: number;
+  runId?: string;
   nonce: number;
 }
 
@@ -735,6 +815,7 @@ interface AppState {
   assistantModelId: string;
   assistantFieldTarget: AssistantFieldTarget | null;
   settingsOpen: boolean;
+  settingsTab: 'backup' | 'models' | 'routing' | 'prompts' | 'skills' | 'proxy' | 'appearance' | 'about';
   commandOpen: boolean;
   trashDrawerOpen: boolean;
   exportModalOpen: boolean;
@@ -779,6 +860,7 @@ interface AppState {
     autoSend?: boolean,
     customPrompt?: string,
   ) => void;
+  openAssistantForRun: (runId: string) => void;
   clearAssistantFieldTarget: () => void;
   setAssistantIncludeContext: (include: boolean) => void;
   setAssistantAutoExecute: (auto: boolean) => void;
@@ -788,8 +870,13 @@ interface AppState {
   executeAssistantMessageActions: (threadKey: string, messageId: string) => void;
   undoAssistantMessageActions: (threadKey: string, messageId: string) => Promise<void>;
   dismissAssistantMessageActions: (threadKey: string, messageId: string) => void;
+  applyFieldCandidate: (threadKey: string, messageId: string, candidateId: string) => void;
+  undoFieldCandidate: (threadKey: string, messageId: string, candidateId: string) => void;
   stopAssistantStream: () => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (
+    open: boolean,
+    tab?: 'backup' | 'models' | 'routing' | 'prompts' | 'skills' | 'proxy' | 'appearance' | 'about',
+  ) => void;
   setCommandOpen: (open: boolean) => void;
   setTrashDrawerOpen: (open: boolean) => void;
   setExportModalOpen: (open: boolean) => void;
@@ -968,8 +1055,14 @@ interface AppState {
     followingStopAnchor?: string,
   ) => Promise<string | null>;
   cancelRun: (runId: string) => void;
+  retryRun: (runId: string) => Promise<void>;
+  continueRun: (runId: string) => Promise<void>;
   applyRecoveryCandidate: (runId: string) => void;
   discardRecoveryCandidate: (runId: string) => void;
+  setRunArchived: (runId: string, archived: boolean) => void;
+  archiveAllHistoryRuns: () => void;
+  deleteRun: (runId: string) => void;
+  clearHistoryRuns: (archivedOnly: boolean) => void;
 
   // Knowledge Base
   addKnowledgeDoc: (
@@ -1043,6 +1136,21 @@ function mutateBook(
   );
 }
 
+function closeRunMonitorIfWatching(
+  get: () => AppState,
+  set: (partial: Partial<AppState>) => void,
+  runId: string,
+) {
+  const s = get();
+  if (
+    s.assistantOpen &&
+    s.assistantFieldTarget?.mode === 'run-monitor' &&
+    s.assistantFieldTarget.runId === runId
+  ) {
+    set({ assistantOpen: false, assistantFieldTarget: null });
+  }
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   nativeAppInfo: null,
   desktopBootstrapped: false,
@@ -1066,6 +1174,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   assistantModelId: '',
   assistantFieldTarget: null,
   settingsOpen: false,
+  settingsTab: 'models',
   commandOpen: false,
   trashDrawerOpen: false,
   exportModalOpen: false,
@@ -1189,8 +1298,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   lockApp: () => {
     if (!get().settings.appLock.enabled) {
-      get().pushToast('请先在设置 → 备份与安全中启用锁定密码', 'warn');
-      set({ settingsOpen: true });
+      get().pushToast('请先在设置 → 安全与备份中启用锁定密码', 'warn');
+      set({ settingsOpen: true, settingsTab: 'backup' });
       return;
     }
     set({
@@ -1225,6 +1334,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeBookId: bookId,
       activeStage: stage ?? (book.chapters.length > 0 ? 'chapters' : 'setup'),
       activeChapterNumber: defaultChapter,
+      settingsOpen: false,
       pendingDiff: null,
       assistantFieldTarget: prevBookId === bookId ? s.assistantFieldTarget : null,
       // 跨作品切换自动清空未接受的蓝图联动提案，绝不跨书串味
@@ -1262,17 +1372,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       activeBookId: null,
       activeLeaseId: null,
+      settingsOpen: false,
       pendingDiff: null,
       assistantFieldTarget: null,
       trashDrawerOpen: false,
       rippleDraft: null,
     });
   },
-  setStage: (stage) => set({ activeStage: stage, pendingDiff: null }),
-  setActiveChapterNumber: (n) => set({ activeChapterNumber: n, pendingDiff: null }),
+  setStage: (stage) => set({ activeStage: stage, settingsOpen: false, pendingDiff: null }),
+  setActiveChapterNumber: (n) => set({ activeChapterNumber: n, settingsOpen: false, pendingDiff: null }),
   setRunDrawerOpen: (open, tab) =>
     set((s) => ({ runDrawerOpen: open, runDrawerTab: tab ?? s.runDrawerTab })),
-  setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setSettingsOpen: (open, tab) =>
+    set((s) => ({ settingsOpen: open, settingsTab: tab ?? s.settingsTab })),
   setCommandOpen: (open) => set({ commandOpen: open }),
   setTrashDrawerOpen: (open) => set({ trashDrawerOpen: open }),
   setExportModalOpen: (open) => set({ exportModalOpen: open }),
@@ -2091,7 +2203,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'planning'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) {
         set((s) => ({
@@ -2882,7 +2994,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'revision'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) return;
       const selLang: WritingLang = book.setup.writingLanguage === 'en' ? 'en' : 'zh';
@@ -3163,7 +3275,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const readyModel = await ensureModelReadyInDesktop(
         selectedModel,
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!readyModel) return;
 
@@ -3223,15 +3335,24 @@ export const useAppStore = create<AppState>((set, get) => ({
         title: `起草第 ${chapterNumber} 章`,
         modelName: readyModel.name,
         status: 'running',
+        phase: 'connecting',
         progress: 5,
         streamOutput: '',
+        thinkingOutput: undefined,
         startedAt: new Date().toISOString(),
         lastProgressAt: new Date().toISOString(),
         diagnostics: diag.diagnostics,
         knowledgeUseSummary: diag.knowledgeUseSummary,
+        resumable: true,
+        retryPayload: {
+          modelId: readyModel.id,
+          authorNote,
+        },
       };
-      set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: true, runDrawerTab: 'active' }));
+      set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: false }));
+      get().openAssistantForRun(runId);
 
+      const targetChars = Math.max(1200, book.setup.wordsPerChapter || 2400);
       let accumulated = '';
       try {
         const nativeRunId = await backendClient.startLlmStreamRun({
@@ -3256,15 +3377,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             }
             if (event.kind === 'delta' && event.delta) {
               accumulated += event.delta;
-              const visibleProse = stripThinkTags(accumulated, true);
-              const estPct = Math.min(96, Math.max(8, Math.round((visibleProse.length / 1800) * 90)));
+              const upd = computeRunStreamUpdate(accumulated, targetChars);
               set((s) => ({
                 runs: s.runs.map((r) =>
                   r.id === runId
                     ? {
                         ...r,
-                        streamOutput: visibleProse,
-                        progress: estPct,
+                        ...upd,
                         lastProgressAt: event.timestamp ?? new Date().toISOString(),
                       }
                     : r,
@@ -3273,12 +3392,22 @@ export const useAppStore = create<AppState>((set, get) => ({
               return;
             }
             if (event.kind === 'completed') {
-              const fullText = stripThinkTags(event.text ?? accumulated, false);
+              const rawFinal = event.text ?? accumulated;
+              const finalSplit = splitThinkContent(rawFinal, false);
+              const fullText = finalSplit.visible;
               const now = new Date().toISOString();
               set((s) => ({
                 runs: s.runs.map((r) =>
                   r.id === runId
-                    ? { ...r, status: 'completed', progress: 100, finishedAt: now, streamOutput: fullText }
+                    ? {
+                        ...r,
+                        status: 'completed',
+                        phase: 'finalizing',
+                        progress: 100,
+                        finishedAt: now,
+                        streamOutput: fullText,
+                        thinkingOutput: finalSplit.thinking || r.thinkingOutput,
+                      }
                     : r,
                 ),
                 books: mutateBook(s.books, bookId, (b) => ({
@@ -3309,10 +3438,14 @@ export const useAppStore = create<AppState>((set, get) => ({
                 })),
               }));
               persistState(get);
+              closeRunMonitorIfWatching(get, set, runId);
               get().pushToast(`第 ${chapterNumber} 章起草完成`, 'success');
               return;
             }
             if (event.kind === 'cancelled') {
+              const rawCand = event.recovery_candidate ?? accumulated;
+              const cleanCand = rawCand ? stripThinkTags(rawCand, false) : '';
+              const thinkSnap = rawCand ? splitThinkContent(rawCand, false).thinking : '';
               set((s) => ({
                 runs: s.runs.map((r) =>
                   r.id === runId
@@ -3320,7 +3453,8 @@ export const useAppStore = create<AppState>((set, get) => ({
                         ...r,
                         status: 'cancelled',
                         finishedAt: new Date().toISOString(),
-                        recoveryCandidate: event.recovery_candidate ?? (accumulated || undefined),
+                        thinkingOutput: thinkSnap || r.thinkingOutput,
+                        recoveryCandidate: cleanCand || undefined,
                       }
                     : r,
                 ),
@@ -3332,6 +3466,9 @@ export const useAppStore = create<AppState>((set, get) => ({
                 get().settings.locale,
                 event.error_code ?? 'LLM_NETWORK_ERROR',
               );
+              const rawCand = event.recovery_candidate ?? accumulated;
+              const cleanCand = rawCand ? stripThinkTags(rawCand, false) : '';
+              const thinkSnap = rawCand ? splitThinkContent(rawCand, false).thinking : '';
               set((s) => ({
                 runs: s.runs.map((r) =>
                   r.id === runId
@@ -3340,7 +3477,8 @@ export const useAppStore = create<AppState>((set, get) => ({
                         status: 'failed',
                         finishedAt: new Date().toISOString(),
                         errorMessage: msg,
-                        recoveryCandidate: event.recovery_candidate ?? (accumulated || undefined),
+                        thinkingOutput: thinkSnap || r.thinkingOutput,
+                        recoveryCandidate: cleanCand || undefined,
                       }
                     : r,
                 ),
@@ -3386,15 +3524,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: `起草第 ${chapterNumber} 章`,
       modelName: resolveModelName(get().settings, 'drafting', modelId),
       status: 'running',
+      phase: 'writing',
       progress: 0,
       streamOutput: '',
       startedAt: new Date().toISOString(),
       lastProgressAt: new Date().toISOString(),
       diagnostics: diag.diagnostics,
       knowledgeUseSummary: diag.knowledgeUseSummary,
+      resumable: true,
+      retryPayload: { modelId, authorNote },
     };
 
-    set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: true, runDrawerTab: 'active' }));
+    set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: false }));
+    get().openAssistantForRun(runId);
 
     try {
       const fullText = await mockStreamDraft(book, chapterNumber, authorNote, {
@@ -3463,6 +3605,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         })),
       }));
       persistState(get);
+      closeRunMonitorIfWatching(get, set, runId);
       get().pushToast(`第 ${chapterNumber} 章起草完成`, 'success');
     } catch {
       set((s) => ({
@@ -3496,6 +3639,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: `批量创作 · 第 ${startChapter}–${startChapter + safeCount - 1} 章`,
       modelName: resolveModelName(get().settings, 'drafting'),
       status: 'running',
+      phase: 'connecting',
       progress: 0,
       streamOutput: '',
       startedAt: new Date().toISOString(),
@@ -3504,15 +3648,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         { label: '批量范围', detail: `共 ${safeCount} 章（上限 10 章/批）`, tokensEstimate: safeCount * 800, lane: 'core' },
         { label: '收尾动作', detail: '退出时仅触发 1 次蓝图 state-check', tokensEstimate: 120, lane: 'core' },
       ],
+      resumable: true,
+      retryPayload: { batchCount: safeCount },
     };
 
-    set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: true, runDrawerTab: 'active', batchModalOpen: false }));
+    set((s) => ({ runs: [run, ...s.runs], runDrawerOpen: false, batchModalOpen: false }));
+    get().openAssistantForRun(runId);
 
     if (isTauriRuntime()) {
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'drafting'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) {
         set((s) => ({
@@ -3569,15 +3716,20 @@ export const useAppStore = create<AppState>((set, get) => ({
             { role: 'user', content: `${fallbackCtx}\n\n请起草《${book.title}》第 ${chNum} 章正文。` },
           ],
           onDelta: (_d, acc) => {
-            const pct = Math.min(95, Math.round(((i + Math.min(0.95, acc.length / 1800)) / safeCount) * 100));
+            const upd = computeRunStreamUpdate(acc, book.setup.wordsPerChapter || 2200);
+            const pct = Math.min(95, Math.round(((i + upd.progress / 100) / safeCount) * 100));
             set((s) => ({
               runs: s.runs.map((r) =>
                 r.id === runId
                   ? {
                       ...r,
+                      phase: upd.phase,
+                      thinkingOutput: upd.thinkingOutput,
                       progress: pct,
                       lastProgressAt: new Date().toISOString(),
-                      streamOutput: `【第 ${chNum} 章】\n${acc.slice(-240)}`,
+                      streamOutput: upd.streamOutput
+                        ? `【第 ${chNum} 章】\n${upd.streamOutput.slice(-280)}`
+                        : '',
                     }
                   : r,
               ),
@@ -3613,6 +3765,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
       persistState(get);
+      if (stoppedStatus === 'completed') {
+        closeRunMonitorIfWatching(get, set, runId);
+      }
       get().pushToast(
         stoppedStatus === 'completed' ? `批量创作完成（${doneCount} 章）` : lastErr ?? `已停止批量创作（已完成 ${doneCount} 章）`,
         stoppedStatus === 'completed' ? 'success' : 'warn',
@@ -3663,6 +3818,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
       persistState(get);
+      closeRunMonitorIfWatching(get, set, runId);
       get().pushToast(`批量创作完成（${doneCount} 章）`, 'success');
     } catch {
       set((s) => ({
@@ -3707,8 +3863,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           title: `审稿第 ${chapterNumber} 章（含必现与秘密守卫）`,
           modelName: resolveModelName(get().settings, 'review'),
           status: 'running',
-          progress: 25,
-          streamOutput: '正在扫描正文、创作资料道与视角边界……',
+          phase: 'connecting',
+          progress: 12,
+          streamOutput: '',
           startedAt: new Date().toISOString(),
           lastProgressAt: new Date().toISOString(),
           diagnostics: diag.diagnostics,
@@ -3717,12 +3874,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...s.runs,
       ],
     }));
+    get().openAssistantForRun(runId);
 
     if (isTauriRuntime()) {
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'review'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) {
         set((s) => ({
@@ -3766,10 +3924,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           { role: 'user', content: `${revBookContext}\n\n${ch.content}` },
         ],
         onDelta: (_d, acc) => {
+          const upd = computeRunStreamUpdate(acc, 900);
           set((s) => ({
             runs: s.runs.map((r) =>
               r.id === runId
-                ? { ...r, streamOutput: acc, progress: Math.min(92, Math.max(25, Math.round(acc.length / 10))) }
+                ? {
+                    ...r,
+                    phase: upd.phase,
+                    thinkingOutput: upd.thinkingOutput,
+                    streamOutput: upd.streamOutput,
+                    progress: Math.max(20, upd.progress),
+                  }
                 : r,
             ),
           }));
@@ -3813,6 +3978,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ),
         }));
         persistState(get);
+        closeRunMonitorIfWatching(get, set, runId);
         get().pushToast(
           prevCount > 0
             ? `新增 ${issues.length - prevCount} 条本章意见，${prevCount} 条上一章错引已折叠`
@@ -3871,6 +4037,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ),
       }));
       persistState(get);
+      closeRunMonitorIfWatching(get, set, runId);
       get().pushToast(`新增 ${issues.length} 条审稿意见`, 'success');
     } catch {
       set((s) => ({
@@ -3936,21 +4103,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           title: `段落补丁修稿 · 第 ${chapterNumber} 章`,
           modelName: resolveModelName(get().settings, 'revision'),
           status: 'running',
+          phase: 'connecting',
           progress: 10,
           streamOutput: '',
           startedAt: new Date().toISOString(),
           lastProgressAt: new Date().toISOString(),
           diagnostics: buildChapterDiagnostics(book, chapterNumber, []).diagnostics,
+          retryPayload: { customInstruction },
         },
         ...s.runs,
       ],
     }));
+    get().openAssistantForRun(runId);
 
     if (isTauriRuntime()) {
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'revision'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) {
         set((s) => ({
@@ -3998,10 +4168,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           { role: 'user', content: `${patchBookContext}\n\n${ch.content}` },
         ],
         onDelta: (_d, acc) => {
+          const upd = computeRunStreamUpdate(acc, 900);
           set((s) => ({
             runs: s.runs.map((r) =>
               r.id === runId
-                ? { ...r, streamOutput: acc, progress: Math.min(92, Math.max(15, Math.round(acc.length / 10))) }
+                ? {
+                    ...r,
+                    phase: upd.phase,
+                    thinkingOutput: upd.thinkingOutput,
+                    streamOutput: upd.streamOutput,
+                    progress: Math.max(15, upd.progress),
+                  }
                 : r,
             ),
           }));
@@ -4073,6 +4250,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               ),
               allSkippedNotice: { bookId, chapterNumber, notes: skippedNotes },
             }));
+            closeRunMonitorIfWatching(get, set, runId);
             get().pushToast(`模型核对后未修改正文，已展示 ${skippedNotes.length} 条未改理由`, 'info');
             return;
           }
@@ -4091,6 +4269,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               summary: `Rust 补丁引擎已应用 ${applied.appliedEditCount} 处局部修改，未命中段落字节级保留。`,
             },
           }));
+          closeRunMonitorIfWatching(get, set, runId);
           get().pushToast(
             droppedCount > 0
               ? `检测到审后正文改动，已保留 ${surviving.length} 条存活意见`
@@ -4147,6 +4326,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           summary: `依据 ${surviving.length} 条意见生成 P1..Pn 局部补丁，未命中段落字节级保留。`,
         },
       }));
+      closeRunMonitorIfWatching(get, set, runId);
       get().pushToast(
         droppedCount > 0
           ? `检测到审后正文改动，已保留 ${surviving.length} 条存活意见`
@@ -4188,6 +4368,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           title: `批注统一修改 · 第 ${chapterNumber} 章`,
           modelName: resolveModelName(get().settings, 'revision'),
           status: 'running',
+          phase: 'connecting',
           progress: 10,
           streamOutput: '',
           startedAt: new Date().toISOString(),
@@ -4197,12 +4378,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...s.runs,
       ],
     }));
+    get().openAssistantForRun(runId);
 
     if (isTauriRuntime()) {
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'revision'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) {
         set((s) => ({
@@ -4247,10 +4429,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           { role: 'user', content: `${annBookContext}\n\n${ch.content}` },
         ],
         onDelta: (_d, acc) => {
+          const upd = computeRunStreamUpdate(acc, 900);
           set((s) => ({
             runs: s.runs.map((r) =>
               r.id === runId
-                ? { ...r, streamOutput: acc, progress: Math.min(92, Math.max(15, Math.round(acc.length / 10))) }
+                ? {
+                    ...r,
+                    phase: upd.phase,
+                    thinkingOutput: upd.thinkingOutput,
+                    streamOutput: upd.streamOutput,
+                    progress: Math.max(15, upd.progress),
+                  }
                 : r,
             ),
           }));
@@ -4278,6 +4467,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 summary: `Rust 补丁引擎已处理 ${openAnn.length} 处批注，请逐段确认。`,
               },
             }));
+            closeRunMonitorIfWatching(get, set, runId);
             return;
           }
         } catch (err) {
@@ -4329,6 +4519,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           summary: `共处理 ${openAnn.length} 处批注，请逐段确认。`,
         },
       }));
+      closeRunMonitorIfWatching(get, set, runId);
     } catch {
       set((s) => ({
         runs: s.runs.map((r) =>
@@ -4353,7 +4544,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const model = await ensureModelReadyInDesktop(
         resolveModelForStage(get().settings, 'revision'),
         get().pushToast,
-        () => set({ settingsOpen: true }),
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
       if (!model) return null;
       const stopHint =
@@ -4425,6 +4616,115 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (ctrl) ctrl.abort();
   },
 
+  retryRun: async (runId) => {
+    const run = get().runs.find((r) => r.id === runId);
+    if (!run) return;
+    if (run.status === 'running') {
+      get().openAssistantForRun(run.id);
+      return;
+    }
+    const book = get().books.find((b) => b.id === run.bookId);
+    if (!book) {
+      get().pushToast('原任务所属作品已不存在，无法重试', 'warn');
+      return;
+    }
+    set({ runDrawerOpen: false });
+    const chNum = run.chapterNumber ?? 1;
+    const payload = run.retryPayload;
+
+    switch (run.taskType) {
+      case 'draft':
+        await get().startDraftGeneration(
+          run.bookId,
+          chNum,
+          payload?.modelId || get().settings.routing.drafting || get().settings.defaultModelId,
+          payload?.authorNote ?? '',
+        );
+        break;
+      case 'batch-draft':
+        await get().startBatchDraft(run.bookId, chNum, payload?.batchCount ?? 3);
+        break;
+      case 'review':
+        await get().startReviewGeneration(run.bookId, chNum);
+        break;
+      case 'revise':
+        await get().startReviseGeneration(run.bookId, chNum, payload?.customInstruction ?? '');
+        break;
+      case 'annotate-batch':
+        await get().startAnnotateBatch(run.bookId, chNum);
+        break;
+      case 'blueprint-check':
+        get().openAssistantForBlueprintCheck(run.bookId, chNum, true);
+        break;
+      default:
+        get().pushToast('该类型任务不支持一键重试', 'info');
+    }
+  },
+
+  continueRun: async (runId) => {
+    const run = get().runs.find((r) => r.id === runId);
+    if (!run) return;
+    if (run.status === 'running') {
+      get().openAssistantForRun(run.id);
+      return;
+    }
+    const book = get().books.find((b) => b.id === run.bookId);
+    if (!book) {
+      get().pushToast('原任务所属作品已不存在，无法继续', 'warn');
+      return;
+    }
+    set({ runDrawerOpen: false });
+    const chNum = run.chapterNumber ?? 1;
+    const payload = run.retryPayload;
+
+    if (run.taskType === 'draft') {
+      if (run.recoveryCandidate?.trim()) {
+        // 先将上次中断前已生成的正文接续写入章节，再无缝继续写完剩余部分
+        const existing = book.chapters.find((c) => c.chapterNumber === chNum)?.content.trim() ?? '';
+        const partial = run.recoveryCandidate.trim();
+        const merged = existing && !existing.endsWith(partial)
+          ? `${existing}\n\n${partial}`
+          : existing || partial;
+        get().updateChapterContent(run.bookId, chNum, merged);
+        set((s) => ({
+          runs: s.runs.map((r) => (r.id === runId ? { ...r, recoveryCandidate: undefined } : r)),
+        }));
+        const baseNote = payload?.authorNote?.trim();
+        const continueNote = baseNote
+          ? `${baseNote}\n（请紧接当前草稿末尾继续写完本章，不要重复前文已写内容）`
+          : '请紧接当前草稿末尾继续写完本章剩余情节，不要重复前文已写内容。';
+        await get().startDraftGeneration(
+          run.bookId,
+          chNum,
+          payload?.modelId || get().settings.routing.drafting || get().settings.defaultModelId,
+          continueNote,
+        );
+        return;
+      }
+      await get().retryRun(runId);
+      return;
+    }
+
+    if (run.taskType === 'batch-draft') {
+      const totalCount = payload?.batchCount ?? 3;
+      const endCh = chNum + totalCount - 1;
+      let nextStart = chNum;
+      while (nextStart <= endCh) {
+        const c = book.chapters.find((x) => x.chapterNumber === nextStart);
+        if (!c || !c.content.trim()) break;
+        nextStart += 1;
+      }
+      if (nextStart > endCh) {
+        get().pushToast('该批次章节均已有草稿内容，无需继续', 'info');
+        return;
+      }
+      await get().startBatchDraft(run.bookId, nextStart, endCh - nextStart + 1);
+      return;
+    }
+
+    await get().retryRun(runId);
+  },
+
   applyRecoveryCandidate: (runId) => {
     const run = get().runs.find((r) => r.id === runId);
     if (!run || !run.recoveryCandidate || !run.chapterNumber) return;
@@ -4445,6 +4745,50 @@ export const useAppStore = create<AppState>((set, get) => ({
       runs: s.runs.map((r) => (r.id === runId ? { ...r, recoveryCandidate: undefined } : r)),
     }));
     persistState(get);
+  },
+
+  setRunArchived: (runId, archived) => {
+    set((s) => ({
+      runs: s.runs.map((r) => (r.id === runId ? { ...r, archived } : r)),
+    }));
+    persistState(get);
+    get().pushToast(archived ? '已归档该条运行记录' : '已取消归档', 'info');
+  },
+
+  archiveAllHistoryRuns: () => {
+    let count = 0;
+    set((s) => ({
+      runs: s.runs.map((r) => {
+        if (r.status !== 'running' && !r.archived) {
+          count += 1;
+          return { ...r, archived: true };
+        }
+        return r;
+      }),
+    }));
+    if (count > 0) {
+      persistState(get);
+      get().pushToast(`已归档 ${count} 条历史记录`, 'info');
+    }
+  },
+
+  deleteRun: (runId) => {
+    set((s) => ({
+      runs: s.runs.filter((r) => r.id !== runId),
+    }));
+    persistState(get);
+    get().pushToast('已删除该条运行记录', 'info');
+  },
+
+  clearHistoryRuns: (archivedOnly) => {
+    set((s) => ({
+      runs: s.runs.filter((r) => {
+        if (r.status === 'running') return true;
+        return archivedOnly ? !r.archived : Boolean(r.archived);
+      }),
+    }));
+    persistState(get);
+    get().pushToast(archivedOnly ? '已清空已归档记录' : '已清空最近历史记录', 'info');
   },
 
   addKnowledgeDoc: (bookId, title, content, materialRole = 'author-material', replaceDocId) => {
@@ -4853,15 +5197,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         : { assistantOpen: !s.assistantOpen, assistantFieldTarget: null },
     ),
   openAssistantForField: ({ fieldKey, fieldLabel, currentText, onApply, draftPrompt }) => {
-    const trimmed = currentText.trim();
     const bookScope = get().activeBookId ?? '__global__';
     const normalizedKey = (fieldKey?.trim() || fieldLabel.trim()).replace(/\s+/g, '_');
     const threadKey = `field:${bookScope}:${normalizedKey}`;
-    const computedPrompt =
-      draftPrompt?.trim() ||
-      (trimmed
-        ? `请结合本书设定，帮我优化「${fieldLabel}」（直接输出可写入栏位的精炼正文）：\n\n我希望调整的方向：`
-        : `请结合本书已有设定，帮我补全「${fieldLabel}」（直接输出可写入栏位的精炼正文）。`);
     set((s) => ({
       assistantOpen: true,
       assistantIncludeContext: true,
@@ -4870,7 +5208,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         mode: 'field',
         fieldLabel,
         currentText,
-        draftPrompt: computedPrompt,
+        draftPrompt: draftPrompt?.trim() || '',
         onApply,
         allowActions: false,
         nonce: (s.assistantFieldTarget?.nonce ?? 0) + 1,
@@ -4927,6 +5265,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (autoSend && promptText) {
       void get().sendAssistantMessage(promptText);
     }
+  },
+  openAssistantForRun: (runId) => {
+    const run = get().runs.find((r) => r.id === runId);
+    if (!run) return;
+    set((s) => ({
+      assistantOpen: true,
+      runDrawerOpen: false,
+      assistantFieldTarget: {
+        threadKey: `run:${runId}`,
+        mode: 'run-monitor',
+        fieldLabel: run.title,
+        currentText: '',
+        draftPrompt: '',
+        allowActions: false,
+        runId,
+        nonce: (s.assistantFieldTarget?.nonce ?? 0) + 1,
+      },
+    }));
   },
   clearAssistantFieldTarget: () => set({ assistantFieldTarget: null }),
   setAssistantIncludeContext: (include) => set({ assistantIncludeContext: include }),
@@ -5120,6 +5476,73 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!isFieldThread) persistState(get);
   },
 
+  applyFieldCandidate: (threadKey, messageId, candidateId) => {
+    const target = get().assistantFieldTarget;
+    if (!target || !target.onApply || target.threadKey !== threadKey) {
+      get().pushToast('请先打开对应栏位的微调面板再填入', 'warn');
+      return;
+    }
+    const list = get().assistantFieldThreads[threadKey] ?? [];
+    const msg = list.find((m) => m.id === messageId);
+    const cand = msg?.fieldCandidates?.find((c) => c.id === candidateId);
+    if (!cand || !cand.text.trim()) return;
+
+    const prevText = target.currentText;
+    target.onApply(cand.text);
+    set((s) => ({
+      assistantFieldTarget: s.assistantFieldTarget
+        ? { ...s.assistantFieldTarget, currentText: cand.text }
+        : null,
+      assistantFieldThreads: {
+        ...s.assistantFieldThreads,
+        [threadKey]: (s.assistantFieldThreads[threadKey] ?? []).map((m) =>
+          m.id === messageId && m.fieldCandidates
+            ? {
+                ...m,
+                fieldCandidates: m.fieldCandidates.map((c) =>
+                  c.id === candidateId
+                    ? { ...c, applied: true, previousText: c.previousText ?? prevText }
+                    : { ...c, applied: false },
+                ),
+              }
+            : m,
+        ),
+      },
+    }));
+    get().pushToast(`已将「${cand.label}」填入「${target.fieldLabel}」`, 'success');
+  },
+
+  undoFieldCandidate: (threadKey, messageId, candidateId) => {
+    const target = get().assistantFieldTarget;
+    if (!target || !target.onApply || target.threadKey !== threadKey) return;
+    const list = get().assistantFieldThreads[threadKey] ?? [];
+    const msg = list.find((m) => m.id === messageId);
+    const cand = msg?.fieldCandidates?.find((c) => c.id === candidateId);
+    if (!cand || cand.previousText === undefined) return;
+
+    const restored = cand.previousText;
+    target.onApply(restored);
+    set((s) => ({
+      assistantFieldTarget: s.assistantFieldTarget
+        ? { ...s.assistantFieldTarget, currentText: restored }
+        : null,
+      assistantFieldThreads: {
+        ...s.assistantFieldThreads,
+        [threadKey]: (s.assistantFieldThreads[threadKey] ?? []).map((m) =>
+          m.id === messageId && m.fieldCandidates
+            ? {
+                ...m,
+                fieldCandidates: m.fieldCandidates.map((c) =>
+                  c.id === candidateId ? { ...c, applied: false } : c,
+                ),
+              }
+            : m,
+        ),
+      },
+    }));
+    get().pushToast(`已撤销「${target.fieldLabel}」的填入`, 'info');
+  },
+
   clearAssistantThread: (threadKey) => {
     const key = threadKey ?? get().assistantFieldTarget?.threadKey ?? get().activeBookId ?? '__global__';
     if (get().assistantStreamingThreadKey === key) {
@@ -5142,49 +5565,56 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   stopAssistantStream: () => {
+    if (assistantActiveSessionId !== null) {
+      assistantCancelledSessions.add(assistantActiveSessionId);
+      assistantActiveSessionId = null;
+    }
+    if (assistantDeltaFlushRaf !== null) {
+      window.cancelAnimationFrame(assistantDeltaFlushRaf);
+      assistantDeltaFlushRaf = null;
+    }
     if (assistantNativeRunId && isTauriRuntime()) {
-      void backendClient.cancelRun(assistantNativeRunId).catch(() => {});
+      const runToCancel = assistantNativeRunId;
       assistantNativeRunId = null;
+      void backendClient.cancelRun(runToCancel).catch(() => {});
     }
     if (assistantAbortController) {
       assistantAbortController.abort();
       assistantAbortController = null;
     }
-    const streamingKey = get().assistantStreamingThreadKey;
-    if (!streamingKey) return;
-    if (streamingKey.startsWith('field:')) {
-      set((s) => ({
-        assistantStreamingThreadKey: null,
-        assistantFieldThreads: {
-          ...s.assistantFieldThreads,
-          [streamingKey]: (s.assistantFieldThreads[streamingKey] ?? []).map((msg) =>
+    const finalizeStreaming = (map: Record<string, AssistantMessage[]>) => {
+      let changed = false;
+      const next: Record<string, AssistantMessage[]> = {};
+      for (const [k, list] of Object.entries(map)) {
+        const hasStreaming = list.some((m) => m.status === 'streaming');
+        if (hasStreaming) {
+          changed = true;
+          next[k] = list.map((msg) =>
             msg.status === 'streaming'
-              ? { ...msg, status: 'cancelled', content: msg.content || '（已停止生成）' }
+              ? { ...msg, status: 'cancelled' as const, content: msg.content || '（已停止生成）' }
               : msg,
-          ),
-        },
-      }));
-      return;
-    }
-    set((s) => ({
+          );
+        } else {
+          next[k] = list;
+        }
+      }
+      return { next, changed };
+    };
+    const mainRes = finalizeStreaming(get().assistantThreads);
+    const fieldRes = finalizeStreaming(get().assistantFieldThreads);
+    set({
       assistantStreamingThreadKey: null,
-      assistantThreads: {
-        ...s.assistantThreads,
-        [streamingKey]: (s.assistantThreads[streamingKey] ?? []).map((msg) =>
-          msg.status === 'streaming'
-            ? { ...msg, status: 'cancelled', content: msg.content || '（已停止生成）' }
-            : msg,
-        ),
-      },
-    }));
-    persistState(get);
+      assistantThreads: mainRes.changed ? mainRes.next : get().assistantThreads,
+      assistantFieldThreads: fieldRes.changed ? fieldRes.next : get().assistantFieldThreads,
+    });
+    if (mainRes.changed) persistState(get);
   },
 
   sendAssistantMessage: async (rawPrompt) => {
     const prompt = rawPrompt.trim();
     if (!prompt) return;
     if (get().assistantStreamingThreadKey) {
-      get().pushToast('AI 助手正在回复中，请先等待完成或点击停止', 'info');
+      get().pushToast('AI 助手正在回复中，请先等待完成或点击「停止」中断', 'info');
       return;
     }
 
@@ -5199,15 +5629,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.assistantModelId || undefined,
     );
 
-    let desktopModel: ModelConfig | null = null;
-    if (isTauriRuntime()) {
-      desktopModel = await ensureModelReadyInDesktop(
-        chosenModel,
-        get().pushToast,
-        () => set({ settingsOpen: true }),
-      );
-      if (!desktopModel) return;
-    }
+    const mySessionId = ++assistantSessionSeq;
+    assistantActiveSessionId = mySessionId;
+    assistantCancelledSessions.delete(mySessionId);
 
     const now = new Date().toISOString();
     const userMsg: AssistantMessage = {
@@ -5223,7 +5647,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       role: 'assistant',
       content: '',
       createdAt: now,
-      modelName: desktopModel?.name ?? chosenModel?.name ?? 'Mock 助手',
+      modelName: chosenModel?.name ?? 'Mock 助手',
       status: 'streaming',
     };
 
@@ -5231,14 +5655,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       ? (state.assistantFieldThreads[threadKey] ?? [])
       : (state.assistantThreads[threadKey] ?? []);
     const historyForLlm = prevThread
-      .filter((m) => m.status !== 'error' && m.content.trim())
-      .slice(-16)
-      .map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.role === 'assistant' ? stripThinkTags(m.content, false) : m.content,
-      }))
+      .filter((m) => m.status !== 'error' && m.status !== 'streaming' && m.content.trim())
+      .slice(-12)
+      .map((m) => {
+        const raw = m.role === 'assistant' ? stripThinkTags(m.content, false) : m.content;
+        const clipped = raw.length > 2600 ? `${raw.slice(0, 2600)}…` : raw;
+        return {
+          role: m.role as 'user' | 'assistant',
+          content: clipped,
+        };
+      })
       .filter((m) => m.content.trim().length > 0);
 
+    // 立即进入流式状态，确保「停止」按钮零延迟出现
     if (isFieldMode) {
       set((s) => ({
         assistantOpen: true,
@@ -5281,6 +5710,36 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     };
 
+    const releaseSessionLock = () => {
+      if (assistantActiveSessionId === mySessionId) {
+        assistantActiveSessionId = null;
+        assistantNativeRunId = null;
+        if (get().assistantStreamingThreadKey === threadKey) {
+          set({ assistantStreamingThreadKey: null });
+        }
+      }
+    };
+
+    let desktopModel: ModelConfig | null = null;
+    if (isTauriRuntime()) {
+      desktopModel = await ensureModelReadyInDesktop(
+        chosenModel,
+        get().pushToast,
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
+      );
+      if (!desktopModel || assistantCancelledSessions.has(mySessionId)) {
+        updateAssistantMsg({
+          status: 'cancelled',
+          content: assistantCancelledSessions.has(mySessionId)
+            ? '（已停止生成）'
+            : '（未配置可用模型密钥，请先在设置中配置模型）',
+        });
+        releaseSessionLock();
+        return;
+      }
+      updateAssistantMsg({ modelName: desktopModel.name });
+    }
+
     const systemPrompt =
       fieldTarget && fieldTarget.mode === 'blueprint-check' && activeBook
         ? buildBlueprintCheckAssistantSystemPrompt(
@@ -5316,6 +5775,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       let accumulated = '';
       let finishedStatus: AssistantMessage['status'] = 'done';
       let errorMessage: string | undefined;
+      let myNativeRunId: string | null = null;
+
+      const scheduleDeltaFlush = () => {
+        if (assistantDeltaFlushRaf !== null) return;
+        assistantDeltaFlushRaf = window.requestAnimationFrame(() => {
+          assistantDeltaFlushRaf = null;
+          if (assistantCancelledSessions.has(mySessionId)) return;
+          updateAssistantMsg({ content: accumulated, status: 'streaming' });
+        });
+      };
+
+      const cancelDeltaFlush = () => {
+        if (assistantDeltaFlushRaf !== null) {
+          window.cancelAnimationFrame(assistantDeltaFlushRaf);
+          assistantDeltaFlushRaf = null;
+        }
+      };
 
       try {
         await backendClient.startLlmStreamRun({
@@ -5339,25 +5815,38 @@ export const useAppStore = create<AppState>((set, get) => ({
           ],
           onEvent: (event) => {
             if (event.kind === 'started') {
-              assistantNativeRunId = event.run_id;
+              myNativeRunId = event.run_id;
+              if (assistantCancelledSessions.has(mySessionId)) {
+                void backendClient.cancelRun(event.run_id).catch(() => {});
+                return;
+              }
+              if (assistantActiveSessionId === mySessionId) {
+                assistantNativeRunId = event.run_id;
+              }
+              return;
+            }
+            if (assistantCancelledSessions.has(mySessionId)) {
               return;
             }
             if (event.kind === 'delta' && event.delta) {
               accumulated += event.delta;
-              updateAssistantMsg({ content: accumulated, status: 'streaming' });
+              scheduleDeltaFlush();
               return;
             }
             if (event.kind === 'completed') {
+              cancelDeltaFlush();
               accumulated = event.text ?? accumulated;
               finishedStatus = 'done';
               return;
             }
             if (event.kind === 'cancelled') {
+              cancelDeltaFlush();
               accumulated = event.recovery_candidate ?? accumulated;
               finishedStatus = 'cancelled';
               return;
             }
             if (event.kind === 'failed') {
+              cancelDeltaFlush();
               accumulated = event.recovery_candidate ?? accumulated;
               finishedStatus = 'error';
               errorMessage = translateErrorCode(
@@ -5368,41 +5857,102 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
         });
       } catch (err) {
+        cancelDeltaFlush();
         const { code, detail } = extractBackendError(err);
-        if (code === 'LLM_CANCELLED') {
+        if (code === 'LLM_CANCELLED' || assistantCancelledSessions.has(mySessionId)) {
           finishedStatus = 'cancelled';
         } else {
+          if (code === 'LLM_CONTEXT_TOO_LONG' && desktopModel) {
+            get().learnModelContextWindow(desktopModel.id, detail);
+          }
           finishedStatus = 'error';
           const baseMsg = translateErrorCode(get().settings.locale, code);
           errorMessage = detail ? `${baseMsg}：${detail}` : baseMsg;
         }
       } finally {
-        assistantNativeRunId = null;
+        cancelDeltaFlush();
+        if (myNativeRunId && assistantNativeRunId === myNativeRunId) {
+          assistantNativeRunId = null;
+        }
+      }
+
+      if (assistantCancelledSessions.has(mySessionId)) {
+        assistantCancelledSessions.delete(mySessionId);
+        releaseSessionLock();
+        return;
       }
 
       const visibleOnly = stripThinkTags(accumulated, false);
+      const isPureFieldMode = Boolean(fieldTarget && fieldTarget.mode === 'field');
       const parsedActions = actionsEnabledForTurn
         ? splitAssistantActionBlock(visibleOnly).actions
         : [];
+      const parsedField = isPureFieldMode
+        ? splitFieldCandidateBlocks(visibleOnly, false)
+        : null;
       const strippedRaw = actionsEnabledForTurn
         ? splitAssistantActionBlock(accumulated).displayText
-        : accumulated;
+        : isPureFieldMode
+          ? splitFieldCandidateBlocks(accumulated, false).displayText
+          : accumulated;
+
+      let finalCandidates: FieldCandidateItem[] | undefined =
+        parsedField && parsedField.candidates.length > 0 ? parsedField.candidates : undefined;
+
+      // 若作者明确要求采用某版且模型返回 apply: true，直接精准写入栏位并保留撤销快照
+      let autoAppliedLabel: string | null = null;
+      if (
+        isPureFieldMode &&
+        finishedStatus === 'done' &&
+        finalCandidates &&
+        fieldTarget?.onApply
+      ) {
+        const autoCand = finalCandidates.find((c) => c.autoApply);
+        if (autoCand) {
+          const prevText = get().assistantFieldTarget?.currentText ?? fieldTarget.currentText;
+          fieldTarget.onApply(autoCand.text);
+          autoAppliedLabel = autoCand.label;
+          finalCandidates = finalCandidates.map((c) =>
+            c.id === autoCand.id ? { ...c, applied: true, previousText: prevText } : c,
+          );
+          if (get().assistantFieldTarget?.threadKey === threadKey) {
+            set((s) => ({
+              assistantFieldTarget: s.assistantFieldTarget
+                ? { ...s.assistantFieldTarget, currentText: autoCand.text }
+                : null,
+            }));
+          }
+        }
+      }
+
       const finalContent =
         strippedRaw ||
-        (parsedActions.length > 0
-          ? '已为你整理好以下工作台操作：'
-          : finishedStatus === 'cancelled'
-            ? '（已停止生成）'
-            : '');
+        (finalCandidates && finalCandidates.length > 0
+          ? autoAppliedLabel
+            ? `已为你将「${autoAppliedLabel}」自动填入「${fieldTarget?.fieldLabel}」：`
+            : `已为你准备好 ${finalCandidates.length} 版可直接填入「${fieldTarget?.fieldLabel}」的候选成稿：`
+          : parsedActions.length > 0
+            ? '已为你整理好以下工作台操作：'
+            : finishedStatus === 'cancelled'
+              ? '（已停止生成）'
+              : '');
 
       updateAssistantMsg({
         content: finalContent,
         status: finishedStatus,
         errorMessage,
         actions: parsedActions.length > 0 ? parsedActions : undefined,
+        fieldCandidates: finalCandidates,
       });
-      set({ assistantStreamingThreadKey: null });
+      releaseSessionLock();
       if (!isFieldMode) persistState(get);
+
+      if (autoAppliedLabel && fieldTarget) {
+        get().pushToast(
+          `已自动将「${autoAppliedLabel}」填入「${fieldTarget.fieldLabel}」（支持一键撤销）`,
+          'success',
+        );
+      }
 
       if (
         actionsEnabledForTurn &&
@@ -5440,7 +5990,29 @@ export const useAppStore = create<AppState>((set, get) => ({
               '你可以直接让我核查设定冲突、定位某项器物/势力规则，或者让我整理一份新设定并一键写入知识库。',
             ].join('\n')
           : fieldTarget
-          ? `结合《${activeBook?.title ?? '当前作品'}》的题材与基调，为「${fieldTarget.fieldLabel}」拟定了一版可直接写入的精炼文本：\n\n在危机逼近的局势下，主角必须凭借有限情报在规则与代价之间做出不可逆的抉择，逐步揭开被刻意掩埋的旧案真相。`
+          ? [
+              `已结合《${activeBook?.title ?? '当前作品'}》的题材与基调，为「${fieldTarget.fieldLabel}」拟定 2 版候选成稿，点击下方卡片按钮即可直接填入：`,
+              '```inkwell-field',
+              JSON.stringify(
+                {
+                  label: '方案一（完整递进版）',
+                  text: '在旧秩序崩塌的前夜，他独自守着最后一柄古剑，在人情与古道之间做出不可逆的抉择，逐步揭开被刻意掩埋的宗门旧案。',
+                },
+                null,
+                2,
+              ),
+              '```',
+              '```inkwell-field',
+              JSON.stringify(
+                {
+                  label: '方案二（凝练短版）',
+                  text: '以孤剑对抗时代洪流，宁负千钧代价也不让古道绝响。',
+                },
+                null,
+                2,
+              ),
+              '```',
+            ].join('\n')
           : wantsCreate
         ? [
             `好的，我来为你创建新作品并写好一句话梗概${contextHint}。`,
@@ -5486,13 +6058,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         updateAssistantMsg({ content: acc, status: 'streaming' });
         await new Promise((r) => setTimeout(r, 10));
       }
+      const isPureFieldMode = Boolean(fieldTarget && fieldTarget.mode === 'field');
       const parsed = actionsEnabledForTurn
         ? splitAssistantActionBlock(acc)
         : { displayText: acc, actions: [] as AssistantActionItem[] };
+      const parsedField = isPureFieldMode ? splitFieldCandidateBlocks(acc, false) : null;
+      const finalDisplay = isPureFieldMode
+        ? parsedField?.displayText || `已为你生成候选成稿：`
+        : parsed.displayText || '已整理可执行操作：';
       updateAssistantMsg({
-        content: parsed.displayText || '已整理可执行操作：',
+        content: finalDisplay,
         status: 'done',
         actions: parsed.actions.length > 0 ? parsed.actions : undefined,
+        fieldCandidates:
+          parsedField && parsedField.candidates.length > 0 ? parsedField.candidates : undefined,
       });
       set({ assistantStreamingThreadKey: null });
       if (!isFieldMode) persistState(get);
@@ -5501,9 +6080,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } finally {
       assistantAbortController = null;
-      if (get().assistantStreamingThreadKey === threadKey) {
-        set({ assistantStreamingThreadKey: null });
-      }
+      releaseSessionLock();
     }
   },
 }));

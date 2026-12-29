@@ -4,6 +4,7 @@ import {
   BookOpen,
   FileText,
   GitBranch,
+  Info,
   Layers,
   Moon,
   Network,
@@ -93,6 +94,7 @@ export function CommandPalette() {
     list.push(
       { id: 'open-runs', label: '打开运行侧页', hint: '任务 / 诊断', icon: <Activity size={15} />, run: () => setRunDrawerOpen(true) },
       { id: 'open-settings', label: '打开设置', hint: '模型 / 分工 / 规则 / 代理', icon: <Settings size={15} />, run: () => setSettingsOpen(true) },
+      { id: 'open-about', label: '关于砚台', hint: '项目简介 / 开源地址 / GPL-3.0 协议', icon: <Info size={15} />, run: () => setSettingsOpen(true, 'about') },
       { id: 'toggle-theme', label: '切换浅色 / 深色主题', hint: '外观', icon: <Moon size={15} />, run: () => toggleTheme() },
     );
 

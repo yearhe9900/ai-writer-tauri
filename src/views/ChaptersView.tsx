@@ -85,11 +85,29 @@ export function ChaptersView({ book }: Props) {
     acceptPendingDiff,
     cancelPendingDiff,
     setStage,
+    assistantOpen,
+    setAssistantOpen,
     openConfirm,
     pushToast,
   } = useAppStore();
 
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(!assistantOpen);
+  const inspectorBeforeAssistantRef = useRef(true);
+  const prevAssistantOpenRef = useRef(assistantOpen);
+
+  // 右侧 AI 助手/运行监视窗体展开时自动收起「审稿/批注/版本」辅助栏，避免五栏挤压正文编辑器；关闭后自动恢复
+  useEffect(() => {
+    if (assistantOpen === prevAssistantOpenRef.current) return;
+    prevAssistantOpenRef.current = assistantOpen;
+    if (assistantOpen) {
+      inspectorBeforeAssistantRef.current = inspectorOpen;
+      if (inspectorOpen) {
+        setInspectorOpen(false);
+      }
+    } else if (inspectorBeforeAssistantRef.current) {
+      setInspectorOpen(true);
+    }
+  }, [assistantOpen, inspectorOpen]);
   const [inspectorTab, setInspectorTab] = useState<'review' | 'annotations' | 'versions'>('review');
   const [customReviseNote, setCustomReviseNote] = useState('');
   const [newReviewText, setNewReviewText] = useState('');
@@ -164,6 +182,7 @@ export function ChaptersView({ book }: Props) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (useAppStore.getState().settingsOpen) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setFindOpen((v) => {
@@ -458,7 +477,14 @@ export function ChaptersView({ book }: Props) {
             <button
               type="button"
               className="btn btn-ghost btn-icon btn-sm"
-              onClick={() => setInspectorOpen((v) => !v)}
+              onClick={() => {
+                const next = !inspectorOpen;
+                setInspectorOpen(next);
+                if (next && assistantOpen) {
+                  inspectorBeforeAssistantRef.current = true;
+                  setAssistantOpen(false);
+                }
+              }}
               title={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
               aria-label={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
             >
@@ -928,6 +954,10 @@ export function ChaptersView({ book }: Props) {
                         setAnnComment('');
                         setAnnInputOpen(false);
                         setInspectorOpen(true);
+                        if (assistantOpen) {
+                          inspectorBeforeAssistantRef.current = true;
+                          setAssistantOpen(false);
+                        }
                         setInspectorTab('annotations');
                       }}
                     >

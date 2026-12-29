@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Lock, Plus, Sparkles, Trash2, X } from 'luci
 import { useAppStore } from '../store/useAppStore';
 import { BookProject, StorySecret } from '../types/novel';
 import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
+import { AutoTextarea } from '../components/AutoTextarea';
 import { FieldDiff } from '../components/FieldDiff';
 import { detectStyleLeaks } from '../utils/styleSample';
 import { uid } from '../utils/format';
@@ -123,9 +124,9 @@ export function SetupView({ book }: Props) {
                 onApply={(next) => updateSetup(book.id, { logline: next })}
               />
             </div>
-            <textarea
-              className="textarea"
-              rows={3}
+            <AutoTextarea
+              minHeight={96}
+              maxHeight={260}
               value={s.logline}
               onChange={(e) => updateSetup(book.id, { logline: e.target.value })}
             />
@@ -156,9 +157,9 @@ export function SetupView({ book }: Props) {
                 />
               </div>
             </div>
-            <textarea
-              className="textarea"
-              rows={3}
+            <AutoTextarea
+              minHeight={96}
+              maxHeight={280}
               value={s.styleNotes}
               onChange={(e) => updateSetup(book.id, { styleNotes: e.target.value })}
             />
@@ -168,9 +169,9 @@ export function SetupView({ book }: Props) {
             <label className="field-label">
               本章必现标记（使用独立行 <code>【第N章必现】要求内容</code>）
             </label>
-            <textarea
-              className="textarea"
-              rows={3}
+            <AutoTextarea
+              minHeight={88}
+              maxHeight={240}
               style={{ fontFamily: 'var(--font-mono)', fontSize: 12 }}
               placeholder="例如：【第4章必现】红蜡屑与南墙封条的直接比对。"
               value={s.mustAppearRules}

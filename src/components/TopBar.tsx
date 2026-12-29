@@ -19,6 +19,7 @@ export function TopBar() {
     activeBookId,
     settings,
     runs,
+    settingsOpen,
     assistantOpen,
     assistantStreamingThreadKey,
     closeBook,
@@ -39,7 +40,20 @@ export function TopBar() {
   return (
     <header className="topbar">
       <div className="topbar-left">
-        {activeBook ? (
+        {settingsOpen ? (
+          <>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => setSettingsOpen(false)}
+              title={activeBook ? `返回《${activeBook.title}》` : t('backToLibrary')}
+            >
+              <ChevronLeft size={16} />
+              {activeBook ? activeBook.title : t('backToLibrary')}
+            </button>
+            <span className="crumb-sep">/</span>
+            <span className="book-crumb">{t('settings')}</span>
+          </>
+        ) : activeBook ? (
           <>
             <button className="btn btn-ghost btn-sm" onClick={closeBook} title={t('backToLibrary')}>
               <ChevronLeft size={16} />
@@ -113,9 +127,9 @@ export function TopBar() {
         </button>
 
         <button
-          className="btn btn-ghost btn-icon btn-sm"
-          onClick={() => setSettingsOpen(true)}
-          title={t('settings')}
+          className={`btn btn-icon btn-sm ${settingsOpen ? 'btn-primary' : 'btn-ghost'}`}
+          onClick={() => setSettingsOpen(!settingsOpen)}
+          title={`${t('settings')} (⌘,)`}
         >
           <Settings size={15} />
         </button>

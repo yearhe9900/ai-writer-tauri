@@ -927,7 +927,11 @@ pub fn assemble_chapter_context_with_overrides(
             } else {
                 "角色档案与生死时间线".into()
             },
-            detail: format!("{} characters", char_count),
+            detail: if is_en {
+                format!("{char_count} characters")
+            } else {
+                format!("已载入 {char_count} 位角色")
+            },
             tokens_estimate: estimate_tokens(&characters_section),
             lane: "core",
         },
@@ -937,7 +941,11 @@ pub fn assemble_chapter_context_with_overrides(
             } else {
                 "创作资料道（单独成段）".into()
             },
-            detail: format!("{} chunks", hits.author_material.len()),
+            detail: if is_en {
+                format!("{} chunks", hits.author_material.len())
+            } else {
+                format!("命中 {} 段资料", hits.author_material.len())
+            },
             tokens_estimate: estimate_tokens(&author_section),
             lane: "author-material",
         },
@@ -947,11 +955,19 @@ pub fn assemble_chapter_context_with_overrides(
             } else {
                 "故事秘密视角守卫".into()
             },
-            detail: format!(
-                "known {} / protected {}",
-                secret_part.known_facts.len(),
-                secret_part.protected_secrets.len()
-            ),
+            detail: if is_en {
+                format!(
+                    "known {} / protected {}",
+                    secret_part.known_facts.len(),
+                    secret_part.protected_secrets.len()
+                )
+            } else {
+                format!(
+                    "视角已知 {} 条 · 严禁泄露 {} 条",
+                    secret_part.known_facts.len(),
+                    secret_part.protected_secrets.len()
+                )
+            },
             tokens_estimate: estimate_tokens(&secret_section),
             lane: "secret-guard",
         },
@@ -961,7 +977,11 @@ pub fn assemble_chapter_context_with_overrides(
             } else {
                 "定稿章节道（防剧透）".into()
             },
-            detail: format!("{} chunks (< Ch {})", hits.finalized_chapter.len(), chapter_number),
+            detail: if is_en {
+                format!("{} chunks (< Ch {})", hits.finalized_chapter.len(), chapter_number)
+            } else {
+                format!("命中 {} 段（仅第 {} 章之前）", hits.finalized_chapter.len(), chapter_number)
+            },
             tokens_estimate: estimate_tokens(&finalized_section),
             lane: "finalized-chapter",
         },
@@ -971,26 +991,75 @@ pub fn assemble_chapter_context_with_overrides(
             } else {
                 "伏笔线索与必现标记".into()
             },
-            detail: format!(
-                "active {} / surface {} / hidden {} / must {}",
-                thread_filter.active.len(),
-                thread_filter.surface_only.len(),
-                thread_filter.hidden_later_count,
-                must_appear.len()
-            ),
+            detail: if is_en {
+                format!(
+                    "active {} / surface {} / hidden {} / must {}",
+                    thread_filter.active.len(),
+                    thread_filter.surface_only.len(),
+                    thread_filter.hidden_later_count,
+                    must_appear.len()
+                )
+            } else {
+                format!(
+                    "活跃线索 {} · 表面线索 {} · 隐藏远期 {} · 必现 {}",
+                    thread_filter.active.len(),
+                    thread_filter.surface_only.len(),
+                    thread_filter.hidden_later_count,
+                    must_appear.len()
+                )
+            },
             tokens_estimate: estimate_tokens(&active_threads_section) + must_appear.len() * 30,
             lane: "core",
         },
     ];
 
-    let knowledge_use_summary = format!(
-        "canon: {} chars, author-material: {}, finalized-chapter: {}, protected secrets: {}, active threads: {}",
-        char_count,
-        hits.author_material.len(),
-        hits.finalized_chapter.len(),
-        secret_part.protected_secrets.len(),
-        thread_filter.active.len()
-    );
+    let mut summary_parts: Vec<String> = Vec::new();
+    if char_count > 0 {
+        summary_parts.push(if is_en {
+            format!("{char_count} characters")
+        } else {
+            format!("{char_count} 位角色")
+        });
+    }
+    if !hits.author_material.is_empty() {
+        summary_parts.push(if is_en {
+            format!("{} material chunks", hits.author_material.len())
+        } else {
+            format!("{} 段创作资料", hits.author_material.len())
+        });
+    }
+    if !hits.finalized_chapter.is_empty() {
+        summary_parts.push(if is_en {
+            format!("{} finalized excerpts", hits.finalized_chapter.len())
+        } else {
+            format!("{} 段前文定稿", hits.finalized_chapter.len())
+        });
+    }
+    if !secret_part.protected_secrets.is_empty() {
+        summary_parts.push(if is_en {
+            format!("{} protected secrets", secret_part.protected_secrets.len())
+        } else {
+            format!("{} 条保密边界", secret_part.protected_secrets.len())
+        });
+    }
+    if !thread_filter.active.is_empty() {
+        summary_parts.push(if is_en {
+            format!("{} active threads", thread_filter.active.len())
+        } else {
+            format!("{} 条活跃伏笔", thread_filter.active.len())
+        });
+    }
+    let knowledge_use_summary = if summary_parts.is_empty() {
+        if is_en {
+            "Bound book profile & chapter blueprint".into()
+        } else {
+            "已绑定作品设定与本章蓝图".into()
+        }
+    } else if is_en {
+        format!("Loaded {}", summary_parts.join(", "))
+    } else {
+        format!("已载入：{}", summary_parts.join("、"))
+    };
 
     AssembledContext {
         writing_language: writing_lang.to_string(),

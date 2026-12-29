@@ -13,6 +13,7 @@ import { useAppStore } from '../store/useAppStore';
 import { BookProject } from '../types/novel';
 import { FieldDiff } from '../components/FieldDiff';
 import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
+import { AutoTextarea } from '../components/AutoTextarea';
 import { CustomSelect } from '../components/CustomSelect';
 
 interface Props {
@@ -420,9 +421,9 @@ export function BlueprintsView({ book }: Props) {
                       onApply={(next) => updateBlueprint(book.id, selectedBp.chapterNumber, { goal: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={3}
+                  <AutoTextarea
+                    minHeight={96}
+                    maxHeight={260}
                     value={selectedBp.goal}
                     onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { goal: e.target.value })}
                   />
@@ -436,9 +437,9 @@ export function BlueprintsView({ book }: Props) {
                       onApply={(next) => updateBlueprint(book.id, selectedBp.chapterNumber, { conflict: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={3}
+                  <AutoTextarea
+                    minHeight={96}
+                    maxHeight={260}
                     value={selectedBp.conflict}
                     onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { conflict: e.target.value })}
                   />
@@ -455,9 +456,9 @@ export function BlueprintsView({ book }: Props) {
                       onApply={(next) => updateBlueprint(book.id, selectedBp.chapterNumber, { turningPoint: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={3}
+                  <AutoTextarea
+                    minHeight={96}
+                    maxHeight={260}
                     value={selectedBp.turningPoint}
                     onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { turningPoint: e.target.value })}
                   />
@@ -471,9 +472,9 @@ export function BlueprintsView({ book }: Props) {
                       onApply={(next) => updateBlueprint(book.id, selectedBp.chapterNumber, { hook: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={3}
+                  <AutoTextarea
+                    minHeight={96}
+                    maxHeight={260}
                     value={selectedBp.hook}
                     onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { hook: e.target.value })}
                   />
@@ -516,9 +517,9 @@ export function BlueprintsView({ book }: Props) {
 
               <div>
                 <label className="field-label">补充备注</label>
-                <textarea
-                  className="textarea"
-                  rows={2}
+                <AutoTextarea
+                  minHeight={88}
+                  maxHeight={240}
                   value={selectedBp.notes}
                   onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { notes: e.target.value })}
                 />

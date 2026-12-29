@@ -216,7 +216,7 @@ export function LibraryView() {
                 <button
                   type="button"
                   className={`library-status-pill ${defaultModel ? 'ready' : 'pending'}`}
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => setSettingsOpen(true, 'models')}
                 >
                   <Cpu size={13} />
                   <span>
@@ -228,7 +228,7 @@ export function LibraryView() {
                 <button
                   type="button"
                   className="library-util-link"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => setSettingsOpen(true, 'backup')}
                 >
                   <ArchiveRestore size={13} />
                   从 .ainovel 归档恢复

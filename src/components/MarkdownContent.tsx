@@ -290,7 +290,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function MarkdownContent({ content }: MarkdownContentProps) {
+function MarkdownContentInner({ content }: MarkdownContentProps) {
   const blocks = parseBlocks(content);
 
   return (
@@ -373,3 +373,5 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
     </div>
   );
 }
+
+export const MarkdownContent = React.memo(MarkdownContentInner);

@@ -3,6 +3,7 @@ import { Clock, Link2, Lock, Plus, Sparkles, UserPlus } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { BookProject, CharacterProfile } from '../types/novel';
 import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
+import { AutoTextarea } from '../components/AutoTextarea';
 import { CustomSelect } from '../components/CustomSelect';
 
 interface Props {
@@ -410,9 +411,9 @@ export function CharactersView({ book }: Props) {
                     onApply={(next) => updateCharacter(book.id, selected.id, { summary: next })}
                   />
                 </div>
-                <textarea
-                  className="textarea"
-                  rows={2}
+                <AutoTextarea
+                  minHeight={96}
+                  maxHeight={260}
                   value={selected.summary}
                   onChange={(e) => updateCharacter(book.id, selected.id, { summary: e.target.value })}
                 />
@@ -427,9 +428,9 @@ export function CharactersView({ book }: Props) {
                       onApply={(next) => updateCharacter(book.id, selected.id, { traits: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={2}
+                  <AutoTextarea
+                    minHeight={90}
+                    maxHeight={240}
                     value={selected.traits}
                     onChange={(e) => updateCharacter(book.id, selected.id, { traits: e.target.value })}
                   />
@@ -443,9 +444,9 @@ export function CharactersView({ book }: Props) {
                       onApply={(next) => updateCharacter(book.id, selected.id, { background: next })}
                     />
                   </div>
-                  <textarea
-                    className="textarea"
-                    rows={2}
+                  <AutoTextarea
+                    minHeight={90}
+                    maxHeight={240}
                     value={selected.background}
                     onChange={(e) => updateCharacter(book.id, selected.id, { background: e.target.value })}
                   />

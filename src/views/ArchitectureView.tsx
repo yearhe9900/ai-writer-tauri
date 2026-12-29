@@ -2,6 +2,7 @@ import { Check, CheckCircle2, Sparkles, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { BookProject } from '../types/novel';
 import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
+import { AutoTextarea } from '../components/AutoTextarea';
 
 interface Props {
   book: BookProject;
@@ -180,9 +181,9 @@ export function ArchitectureView({ book }: Props) {
                   </button>
                 </div>
               </div>
-              <textarea
-                className="textarea"
-                rows={sec.rows}
+              <AutoTextarea
+                minHeight={sec.key === 'premise' ? 132 : 152}
+                maxHeight={420}
                 style={{ fontFamily: 'var(--font-serif)', fontSize: 14, lineHeight: 1.85 }}
                 value={a[sec.key]}
                 onChange={(e) => updateArchitecture(book.id, { [sec.key]: e.target.value })}

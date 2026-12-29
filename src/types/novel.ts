@@ -435,8 +435,11 @@ export interface GenerationRun {
   title: string;
   modelName: string;
   status: RunStatus;
+  phase?: 'connecting' | 'thinking' | 'writing' | 'finalizing';
   progress: number;
   streamOutput: string;
+  thinkingOutput?: string;
+  archived?: boolean;
   startedAt: string;
   lastProgressAt?: string;
   finishedAt?: string;
@@ -445,6 +448,12 @@ export interface GenerationRun {
   recoveryCandidate?: string;
   knowledgeUseSummary?: string;
   resumable?: boolean;
+  retryPayload?: {
+    modelId?: string;
+    authorNote?: string;
+    customInstruction?: string;
+    batchCount?: number;
+  };
 }
 
 export interface DiffBlock {
@@ -541,6 +550,15 @@ export interface AssistantActionItem {
   targetStage?: WorkspaceStage;
 }
 
+export interface FieldCandidateItem {
+  id: string;
+  label: string;
+  text: string;
+  autoApply?: boolean;
+  applied?: boolean;
+  previousText?: string;
+}
+
 export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -550,5 +568,6 @@ export interface AssistantMessage {
   status?: 'streaming' | 'done' | 'cancelled' | 'error';
   errorMessage?: string;
   actions?: AssistantActionItem[];
+  fieldCandidates?: FieldCandidateItem[];
   canUndo?: boolean;
 }

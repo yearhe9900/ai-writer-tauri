@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::llm::adapters::{
-    build_request_body, completion_url, extract_context_window_from_error, extract_sse_delta,
+    build_request_body, completion_url, extract_context_window_from_error, extract_sse_parts,
     is_context_length_error, models_list_url, parse_models_response,
 };
 use crate::llm::network::{build_http_client, is_local_or_lan_url};
@@ -8,7 +8,7 @@ use crate::llm::types::{LlmHealthResult, LlmMessage, LlmProtocol, ModelConfig, P
 use crate::security::keyring_store;
 use futures_util::StreamExt;
 use reqwest::RequestBuilder;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 fn keyring_key_for_model(model_id: &str) -> String {
@@ -292,7 +292,12 @@ pub async fn test_connection(model: &ModelConfig, proxy: &ProxyConfig) -> AppRes
     })
 }
 
-/// 发起多协议 SSE 流式补全，支持 CancellationToken 随时取消并保留已生成内容。
+/// 发起多协议 SSE 流式补全，支持：
+/// - CancellationToken 即时中断并保留已生成内容；
+/// - 将 reasoning_content / thinking / thought 实时包装为 `<think>...</think>` 推送，前端可流式展示思考过程；
+/// - 原始字节行缓冲（避免跨包切分中文 UTF-8 字符导致乱码）；
+/// - 收到 `[DONE]` / `message_stop` 立即结束（避免 keep-alive 长连接挂起卡死）；
+/// - 单包空闲超时保护（防止半开连接无限卡住）。
 pub async fn stream_completion<F>(
     model: &ModelConfig,
     proxy: &ProxyConfig,
@@ -305,19 +310,23 @@ where
 {
     let api_key = load_api_key(model);
     let url = completion_url(model, api_key.as_deref());
-    let timeout = if model.is_local || is_local_or_lan_url(&url) {
-        300
-    } else {
-        180
-    };
-    let client = build_http_client(&url, proxy, timeout)?;
+    let is_local = model.is_local || is_local_or_lan_url(&url);
+    let chunk_idle_timeout = Duration::from_secs(if is_local { 180 } else { 120 });
+    // 流式请求不设总耗时硬上限，避免深度思考 + 长章生成超过 5 分钟时被误杀，仅以首包/单包空闲超时兜底
+    let client = build_http_client(&url, proxy, 0)?;
     let body = build_request_body(model, messages, true);
 
     let req = apply_auth_headers(client.post(&url), model.protocol, api_key.as_deref()).json(&body);
 
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(AppError::LlmCancelled),
-        r = req.send() => r.map_err(|e| AppError::LlmNetworkError(e.to_string()))?,
+        r = tokio::time::timeout(chunk_idle_timeout, req.send()) => {
+            match r {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(AppError::LlmNetworkError(e.to_string())),
+                Err(_) => return Err(AppError::LlmNetworkError("等待模型服务首包响应超时".into())),
+            }
+        }
     };
 
     let status = resp.status();
@@ -337,30 +346,84 @@ where
     }
 
     let mut stream = resp.bytes_stream();
-    let mut line_buf = String::new();
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut accumulated = String::new();
+    let mut in_reasoning = false;
 
-    loop {
+    let emit = |piece: &str, acc: &mut String, cb: &mut F| {
+        if piece.is_empty() {
+            return;
+        }
+        acc.push_str(piece);
+        cb(piece, acc.as_str());
+    };
+
+    let handle_line = |line: &str, acc: &mut String, in_think: &mut bool, cb: &mut F| -> bool {
+        let Some(data) = line.strip_prefix("data:") else {
+            return false;
+        };
+        let parts = extract_sse_parts(model.protocol, data);
+        if let Some(thinking) = parts.thinking.as_deref() {
+            if !*in_think {
+                emit("<think>", acc, cb);
+                *in_think = true;
+            }
+            emit(thinking, acc, cb);
+        }
+        if let Some(content) = parts.content.as_deref() {
+            if *in_think {
+                emit("</think>\n", acc, cb);
+                *in_think = false;
+            }
+            emit(content, acc, cb);
+        }
+        parts.done
+    };
+
+    'outer: loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::LlmCancelled),
-            chunk = stream.next() => chunk,
+            res = tokio::time::timeout(chunk_idle_timeout, stream.next()) => {
+                match res {
+                    Ok(item) => item,
+                    Err(_) => {
+                        if !accumulated.trim().is_empty() {
+                            break 'outer;
+                        }
+                        return Err(AppError::LlmNetworkError("模型流式响应长时间无数据，已自动断开".into()));
+                    }
+                }
+            }
         };
         let Some(chunk_res) = next else {
             break;
         };
         let bytes = chunk_res.map_err(|e| AppError::LlmNetworkError(e.to_string()))?;
-        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+        raw_buf.extend_from_slice(&bytes);
 
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim_end_matches('\r').to_string();
-            line_buf.drain(..=pos);
-            if let Some(data) = line.strip_prefix("data:") {
-                if let Some(delta) = extract_sse_delta(model.protocol, data) {
-                    accumulated.push_str(&delta);
-                    on_delta(&delta, &accumulated);
-                }
+        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes = raw_buf.drain(..=pos).collect::<Vec<u8>>();
+            if line_bytes.last() == Some(&b'\n') {
+                line_bytes.pop();
+            }
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            if handle_line(&line, &mut accumulated, &mut in_reasoning, &mut on_delta) {
+                break 'outer;
             }
         }
+    }
+
+    // 处理末尾不带换行符的残余数据行
+    if !raw_buf.is_empty() {
+        let line = String::from_utf8_lossy(&raw_buf);
+        let _ = handle_line(line.trim_end_matches('\r'), &mut accumulated, &mut in_reasoning, &mut on_delta);
+    }
+
+    if in_reasoning {
+        emit("</think>\n", &mut accumulated, &mut on_delta);
     }
 
     Ok(accumulated)

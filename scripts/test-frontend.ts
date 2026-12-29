@@ -37,6 +37,10 @@ import {
   pruneEmptyPromptSections,
   resolvePromptTemplate,
 } from '../src/utils/promptTemplates.ts';
+import {
+  isConversationalMetaReply,
+  splitFieldCandidateBlocks,
+} from '../src/utils/fieldCandidates.ts';
 
 test('thinkFilter splits <think> cleanly and withholds partial tags while streaming', () => {
   const full = splitThinkContent('<think>先构思结构</think>\n正文第一段。', false);
@@ -476,4 +480,40 @@ test('promptTemplates enforces book > global > builtin precedence, immutable con
   assert.ok(ctx.includes('核对钟摆划痕'));
   assert.ok(ctx.includes('钟摆内侧刻有十三道旧划痕'));
   assert.ok(!ctx.includes('REF_ISOLATED'));
+});
+
+test('fieldCandidates extracts clean inkwell-field candidates, supports autoApply, and blocks meta chat replies', () => {
+  const structured = [
+    '为你准备了两版候选，侧重不同：',
+    '```inkwell-field',
+    '{"label":"方案一（完整递进）","text":"他以孤剑对抗旧时代，只求古道重光。"}',
+    '```',
+    '```inkwell-field',
+    '{"label":"方案二（极简版）","text":"孤剑守古道，代价不言明。","apply":true}',
+    '```',
+  ].join('\n');
+
+  const parsed = splitFieldCandidateBlocks(structured, false);
+  assert.equal(parsed.candidates.length, 2);
+  assert.equal(parsed.candidates[0].label, '方案一（完整递进）');
+  assert.equal(parsed.candidates[0].text, '他以孤剑对抗旧时代，只求古道重光。');
+  assert.equal(parsed.candidates[1].autoApply, true);
+  assert.ok(!parsed.displayText.includes('inkwell-field'));
+
+  // Streaming unclosed block stays hidden
+  const streaming = splitFieldCandidateBlocks('说明如下：\n```inkwell-field\n{"label":"方案一"', true);
+  assert.equal(streaming.pendingCandidateBlock, true);
+  assert.equal(streaming.displayText, '说明如下：');
+
+  // Fallback extracts numbered options without leaking commentary
+  const fallback = splitFieldCandidateBlocks(
+    '**方案一**\n张岚是最后一位古剑修，寡言克制。\n\n**方案二**\n孤剑行天下，不问归途。\n\n**取舍说明**：方案一更完整。',
+    false,
+  );
+  assert.equal(fallback.candidates.length, 2);
+  assert.ok(!fallback.candidates[1].text.includes('取舍说明'));
+
+  // Meta conversational confirmations must never be treated as pasteable field prose
+  assert.equal(isConversationalMetaReply('已将方案一写入「张岚 · 简介」。如需微调措辞，随时说。'), true);
+  assert.equal(isConversationalMetaReply('他以孤剑对抗一个时代，只求古道重光，从不提自己的归宿。'), false);
 });

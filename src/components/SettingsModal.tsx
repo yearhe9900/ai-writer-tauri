@@ -1,16 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import {
+  BookOpen,
   Check,
+  ChevronLeft,
   Cloud,
+  Copy,
+  Cpu,
   Download,
+  ExternalLink,
+  FileCode2,
+  GitFork,
+  Globe,
+  Info,
   Lock,
+  Palette,
   Plus,
   RefreshCw,
   RotateCcw,
+  Scale,
   ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import {
@@ -66,9 +79,11 @@ const ROUTING_LABELS: Array<{ key: keyof ModelRouting; label: string; desc: stri
 export function SettingsModal() {
   const {
     books,
+    activeBookId,
     settings,
     nativeAppInfo,
     settingsOpen,
+    settingsTab,
     setSettingsOpen,
     updateSettings,
     updateAppLock,
@@ -91,7 +106,9 @@ export function SettingsModal() {
   const { t, tErr } = useT();
   const isDesktop = isTauriRuntime();
 
-  const [tab, setTab] = useState<'backup' | 'models' | 'routing' | 'prompts' | 'skills' | 'proxy' | 'appearance'>('backup');
+  const tab = settingsTab;
+  const setTab = (next: typeof settingsTab) => setSettingsOpen(true, next);
+  const activeBook = books.find((b) => b.id === activeBookId) ?? null;
   const [testingId, setTestingId] = useState<string | null>(null);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [testingDav, setTestingDav] = useState(false);
@@ -117,6 +134,27 @@ export function SettingsModal() {
   const [newSkillContent, setNewSkillContent] = useState('');
   const [skillPreviewBlocked, setSkillPreviewBlocked] = useState<string[] | null>(null);
 
+  const openExternal = async (url: string) => {
+    try {
+      if (isDesktop) {
+        await openUrl(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast(`已复制${label}`, 'success');
+    } catch {
+      pushToast('复制失败，请手动选中复制', 'warn');
+    }
+  };
+
   useEffect(() => {
     setNewPassHint(settings.appLock.hint);
   }, [settings.appLock.hint, settingsOpen]);
@@ -134,47 +172,202 @@ export function SettingsModal() {
     });
   }, [settingsOpen, isDesktop, settings.models]);
 
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const el = document.activeElement as HTMLElement | null;
+      if (
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.isContentEditable)
+      ) {
+        return;
+      }
+      if (useAppStore.getState().commandOpen || useAppStore.getState().confirmDialog) return;
+      setSettingsOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, setSettingsOpen]);
+
   if (!settingsOpen) return null;
 
+  const SECTION_META: Record<
+    typeof settingsTab,
+    { title: string; desc: string }
+  > = {
+    models: {
+      title: t('tabModels'),
+      desc: '配置本地或云端大模型端点、API 密钥与上下文窗口上限，密钥仅加密保存在本机应用数据目录。',
+    },
+    routing: {
+      title: t('tabRouting'),
+      desc: '按写作阶段独立指派模型，兼顾长文起草文笔、审稿推理精度与后台派生速度。',
+    },
+    prompts: {
+      title: t('tabPrompts'),
+      desc: '管理各 AI 功能模块的全局与当前作品级提示词，自定义文风与指令的同时守住防剧透与补丁铁律。',
+    },
+    skills: {
+      title: t('tabSkills'),
+      desc: '启用纯文本创作规范 Skill，按写作阶段自动注入；安全扫描默认拦截脚本与危险声明。',
+    },
+    proxy: {
+      title: t('tabProxy'),
+      desc: '配置出站 HTTP/SOCKS5 代理；局域网与本机模型（Ollama / LM Studio）自动直连不绕代理。',
+    },
+    backup: {
+      title: t('tabBackup'),
+      desc: '管理本地应用锁、WebDAV 文件级加密云备份与便携归档（.ainovel / JSON）的导入导出。',
+    },
+    appearance: {
+      title: t('tabAppearance'),
+      desc: '调整界面语言、宣纸浅色 / 松墨深色主题、正文字号、创作策略与后台任务通知偏好。',
+    },
+    about: {
+      title: t('tabAbout'),
+      desc: '项目定位、开源仓库地址、GNU GPL-3.0 开源协议与核心技术栈说明。',
+    },
+  };
+
   return (
-    <div className="overlay-backdrop" onClick={() => setSettingsOpen(false)}>
-      <div
-        className="modal-panel"
-        style={{ width: tab === 'prompts' ? 880 : 780, height: tab === 'prompts' ? 660 : 610 }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="modal-header">
-          <h3 className="modal-title">{t('settings')}</h3>
-          <button className="btn btn-ghost btn-icon btn-sm" onClick={() => setSettingsOpen(false)}>
-            <X size={16} />
+    <div className="settings-page">
+      <aside className="settings-nav" aria-label={t('settings')}>
+        <div className="settings-nav-header">
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm settings-back-btn"
+            onClick={() => setSettingsOpen(false)}
+          >
+            <ChevronLeft size={15} />
+            <span className="settings-back-label">
+              {activeBook ? `返回《${activeBook.title}》` : '返回书房'}
+            </span>
+          </button>
+          <div className="settings-nav-heading">
+            <h2 className="settings-nav-title">{t('settings')}</h2>
+            <span className="settings-nav-shortcut">⌘,</span>
+          </div>
+        </div>
+
+        <div className="settings-nav-scroll">
+          <div className="rail-section-label">AI 与模型</div>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'models' ? 'active' : ''}`}
+            onClick={() => setTab('models')}
+          >
+            <span className="rail-item-left">
+              <Cpu size={15} />
+              <span>{t('tabModels')}</span>
+            </span>
+            <span className="rail-count">{settings.models.length}</span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'routing' ? 'active' : ''}`}
+            onClick={() => setTab('routing')}
+          >
+            <span className="rail-item-left">
+              <GitFork size={15} />
+              <span>{t('tabRouting')}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'prompts' ? 'active' : ''}`}
+            onClick={() => setTab('prompts')}
+          >
+            <span className="rail-item-left">
+              <FileCode2 size={15} />
+              <span>{t('tabPrompts')}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'skills' ? 'active' : ''}`}
+            onClick={() => setTab('skills')}
+          >
+            <span className="rail-item-left">
+              <Sparkles size={15} />
+              <span>{t('tabSkills')}</span>
+            </span>
+            <span className="rail-count">{settings.skills.length}</span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'proxy' ? 'active' : ''}`}
+            onClick={() => setTab('proxy')}
+          >
+            <span className="rail-item-left">
+              <Globe size={15} />
+              <span>{t('tabProxy')}</span>
+            </span>
+          </button>
+
+          <div className="rail-section-label" style={{ marginTop: 12 }}>
+            安全与数据
+          </div>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'backup' ? 'active' : ''}`}
+            onClick={() => setTab('backup')}
+          >
+            <span className="rail-item-left">
+              <ShieldCheck size={15} />
+              <span>{t('tabBackup')}</span>
+            </span>
+          </button>
+
+          <div className="rail-section-label" style={{ marginTop: 12 }}>
+            外观与偏好
+          </div>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'appearance' ? 'active' : ''}`}
+            onClick={() => setTab('appearance')}
+          >
+            <span className="rail-item-left">
+              <Palette size={15} />
+              <span>{t('tabAppearance')}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`rail-item ${tab === 'about' ? 'active' : ''}`}
+            onClick={() => setTab('about')}
+          >
+            <span className="rail-item-left">
+              <Info size={15} />
+              <span>{t('tabAbout')}</span>
+            </span>
           </button>
         </div>
 
-        <div className="tabs" style={{ paddingLeft: 16 }}>
-          <button className={`tab-btn ${tab === 'backup' ? 'active' : ''}`} onClick={() => setTab('backup')}>
-            {t('tabBackup')}
-          </button>
-          <button className={`tab-btn ${tab === 'models' ? 'active' : ''}`} onClick={() => setTab('models')}>
-            {t('tabModels')} ({settings.models.length})
-          </button>
-          <button className={`tab-btn ${tab === 'routing' ? 'active' : ''}`} onClick={() => setTab('routing')}>
-            {t('tabRouting')}
-          </button>
-          <button className={`tab-btn ${tab === 'prompts' ? 'active' : ''}`} onClick={() => setTab('prompts')}>
-            {t('tabPrompts')}
-          </button>
-          <button className={`tab-btn ${tab === 'skills' ? 'active' : ''}`} onClick={() => setTab('skills')}>
-            {t('tabSkills')} ({settings.skills.length})
-          </button>
-          <button className={`tab-btn ${tab === 'proxy' ? 'active' : ''}`} onClick={() => setTab('proxy')}>
-            {t('tabProxy')}
-          </button>
-          <button className={`tab-btn ${tab === 'appearance' ? 'active' : ''}`} onClick={() => setTab('appearance')}>
-            {t('tabAppearance')}
-          </button>
-        </div>
+        {isDesktop && nativeAppInfo && (
+          <div className="settings-nav-footer">
+            <span>
+              {t('brandName')} v{nativeAppInfo.version}
+            </span>
+            <span>
+              {nativeAppInfo.platform} / {nativeAppInfo.arch}
+            </span>
+          </div>
+        )}
+      </aside>
 
-        <div className="modal-body stack" style={{ gap: 14 }}>
+      <main className="settings-content">
+        <div className={`settings-content-inner ${tab === 'prompts' ? 'wide' : ''}`}>
+          <div className="settings-page-header">
+            <div>
+              <h2 className="page-title">{SECTION_META[tab].title}</h2>
+              <p className="page-sub">{SECTION_META[tab].desc}</p>
+            </div>
+          </div>
+
+          <div className="stack" style={{ gap: 16 }}>
           {tab === 'backup' && (
             <>
               <div className="card stack" style={{ padding: 14, gap: 10 }}>
@@ -1158,8 +1351,173 @@ export function SettingsModal() {
               )}
             </div>
           )}
+
+          {tab === 'about' && (
+            <div className="stack" style={{ gap: 16 }}>
+              <div className="card about-hero-card">
+                <div className="about-hero-left">
+                  <div className="about-seal">砚</div>
+                  <div className="stack" style={{ gap: 4 }}>
+                    <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                      <strong className="about-brand-name">砚台 · Inkwell Studio</strong>
+                      <span className="badge badge-accent">
+                        v{nativeAppInfo?.version ?? '0.2.0'}
+                      </span>
+                      <span className="badge badge-sage">GPL-3.0</span>
+                    </div>
+                    <p className="about-tagline">
+                      长篇有章法，落笔归作者。本地优先的开源 AI 长篇小说写作桌面工作台。
+                    </p>
+                    {isDesktop && nativeAppInfo && (
+                      <div className="about-env-meta">
+                        运行环境：{nativeAppInfo.platform} / {nativeAppInfo.arch} · 数据目录：app.inkwell.studio
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="card stack" style={{ padding: 18, gap: 12 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <BookOpen size={15} style={{ color: 'var(--accent)' }} />
+                  <strong style={{ fontSize: 14 }}>项目简介</strong>
+                </div>
+                <p className="about-prose">
+                  <strong>砚台（Inkwell Studio）</strong>是一款基于{' '}
+                  <code>Tauri 2 + Rust + React 19 + TypeScript</code>{' '}
+                  独立构建的本地优先 AI 长篇创作桌面软件。它专为十万字至百万字级长篇故事的持续创作与修订而设计，拒绝账号绑定与黑盒代写，将全部设定事实、角色时间线、视角秘密与修订决定权完整交还给作者本人。
+                </p>
+                <div className="about-pillars">
+                  <div className="about-pillar-item">
+                    <strong>本地优先与零账号隐私</strong>
+                    <span>
+                      作品库落地本机 SQLite（WAL + FTS5），API 密钥以 ChaCha20-Poly1305 加密保存，支持 Argon2id 应用锁与 WebDAV 自主云备份。
+                    </span>
+                  </div>
+                  <div className="about-pillar-item">
+                    <strong>视角信息差与防剧透守卫</strong>
+                    <span>
+                      严格区分计划揭晓章、读者已知与角色知情权，分道知识库检索硬排除未来章节与参考书专名，防止 AI 提前剧透或设定串味。
+                    </span>
+                  </div>
+                  <div className="about-pillar-item">
+                    <strong>段落级补丁与作者主导</strong>
+                    <span>
+                      AI 审稿、修稿与批注均生成 P1..Pn 局部差异补丁，未命中段落字节级保留全角缩进，每一处改动由作者逐段拍板。
+                    </span>
+                  </div>
+                  <div className="about-pillar-item">
+                    <strong>多模型路由与便携归档</strong>
+                    <span>
+                      支持云端主流模型及 Ollama / LM Studio 本地模型按阶段分工路由，支持 Markdown / TXT 成稿导出与 .ainovel 便携归档迁移。
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="card stack" style={{ padding: 18, gap: 12 }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <Globe size={15} style={{ color: 'var(--accent)' }} />
+                  <strong style={{ fontSize: 14 }}>开源地址与社区</strong>
+                </div>
+                <div className="about-link-list">
+                  {[
+                    {
+                      label: 'GitHub 源码仓库',
+                      url: 'https://github.com/yearhe9900/ai-writer-tauri',
+                      desc: '查看完整源码、架构文档与提交记录',
+                    },
+                    {
+                      label: '发行版下载（Releases）',
+                      url: 'https://github.com/yearhe9900/ai-writer-tauri/releases',
+                      desc: '获取 macOS / Windows 最新安装包',
+                    },
+                    {
+                      label: '问题反馈与功能建议（Issues）',
+                      url: 'https://github.com/yearhe9900/ai-writer-tauri/issues',
+                      desc: '提交 Bug 报告、交互建议或协作讨论',
+                    },
+                    {
+                      label: '版本更新日志（CHANGELOG）',
+                      url: 'https://github.com/yearhe9900/ai-writer-tauri/blob/main/CHANGELOG.md',
+                      desc: '查看各版本功能演进与修复清单',
+                    },
+                  ].map((item) => (
+                    <div key={item.url} className="about-link-row">
+                      <div className="stack" style={{ gap: 2, minWidth: 0 }}>
+                        <strong style={{ fontSize: 13 }}>{item.label}</strong>
+                        <span className="about-link-url">{item.url}</span>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {item.desc}
+                        </span>
+                      </div>
+                      <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void copyText(item.url, item.label)}
+                        >
+                          <Copy size={13} />
+                          复制
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => void openExternal(item.url)}
+                        >
+                          <ExternalLink size={13} />
+                          打开
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card stack" style={{ padding: 18, gap: 12 }}>
+                <div className="row-between" style={{ gap: 12, flexWrap: 'wrap' }}>
+                  <div className="row" style={{ gap: 8 }}>
+                    <Scale size={15} style={{ color: 'var(--accent)' }} />
+                    <strong style={{ fontSize: 14 }}>开源证书</strong>
+                  </div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <span className="badge badge-sage">GNU General Public License v3.0</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        void openExternal(
+                          'https://github.com/yearhe9900/ai-writer-tauri/blob/main/LICENSE',
+                        )
+                      }
+                    >
+                      <ExternalLink size={13} />
+                      查看完整 LICENSE
+                    </button>
+                  </div>
+                </div>
+
+                <p className="about-prose">
+                  本项目遵循 <strong>GNU 通用公共许可证第三版（GPL-3.0）</strong>开源发布。您可以自由使用、研究、修改并重新分发本软件；若您公开发布基于本项目的修改版本或衍生作品，请同样以 GPL-3.0 协议开放源代码并保留原作者版权声明。本软件按「现状」提供，不附带任何明示或默示担保。
+                </p>
+
+                <div className="about-license-box">
+                  <div>
+                    <strong>Copyright © 2026 yearhe9900 · Inkwell Studio (砚台)</strong>
+                  </div>
+                  <div>
+                    SPDX-License-Identifier: <code>GPL-3.0-only</code>
+                  </div>
+                  <div style={{ marginTop: 4 }}>
+                    核心开源依赖致谢：Tauri 2（MIT / Apache-2.0）、Rust 生态（rusqlite / reqwest / tokio / argon2 / chacha20poly1305 / zip，MIT / Apache-2.0）、React 19 &amp; Zustand（MIT）、Lucide Icons（ISC）、SQLite（Public Domain）。
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+          </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }
