@@ -2,20 +2,25 @@ import { useMemo, useRef, useState } from 'react';
 import {
   ArchiveRestore,
   ArrowRight,
+  BookMarked,
   BookPlus,
   Cpu,
+  Download,
   FileUp,
   FolderOpen,
   GitBranch,
   HardDrive,
   Lock,
+  Network,
   Palette,
   Search,
   Sparkles,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import { openContextMenu } from '../components/ContextMenu';
 import { backendClient, extractBackendError, isTauriRuntime } from '../services/client';
 import { BookProject } from '../types/novel';
 import { countChineseAndWords, formatShortDate } from '../utils/format';
@@ -39,6 +44,7 @@ export function LibraryView() {
     createBook,
     importNovelWithIntent,
     setCoverModalBookId,
+    setExportModalOpen,
     deleteBook,
     openConfirm,
     setSettingsOpen,
@@ -285,10 +291,85 @@ export function LibraryView() {
                       key={book.id}
                       type="button"
                       className={`book-card ${selectedBook?.id === book.id ? 'selected' : ''}`}
-                      title={`点击快速进入《${book.title}》正文写作`}
+                      title={`点击快速进入《${book.title}》正文写作（右键更多操作）`}
                       onMouseEnter={() => setSelectedId(book.id)}
                       onFocus={() => setSelectedId(book.id)}
                       onClick={() => openBook(book.id, 'chapters')}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setSelectedId(book.id);
+                        openContextMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          title: `《${book.title}》`,
+                          items: [
+                            {
+                              id: 'bk-write',
+                              label: t('enterWriting'),
+                              icon: <ArrowRight size={14} />,
+                              accent: true,
+                              onSelect: () => openBook(book.id, 'chapters'),
+                            },
+                            { type: 'separator' },
+                            {
+                              id: 'bk-blueprints',
+                              label: '打开章节蓝图',
+                              icon: <Sparkles size={14} />,
+                              onSelect: () => openBook(book.id, 'blueprints'),
+                            },
+                            {
+                              id: 'bk-characters',
+                              label: '打开角色时间线',
+                              icon: <Users size={14} />,
+                              onSelect: () => openBook(book.id, 'characters'),
+                            },
+                            {
+                              id: 'bk-tree',
+                              label: t('readOnlyTree'),
+                              icon: <Network size={14} />,
+                              onSelect: () => openBook(book.id, 'plot-tree'),
+                            },
+                            {
+                              id: 'bk-kb',
+                              label: '打开知识库',
+                              icon: <BookMarked size={14} />,
+                              onSelect: () => openBook(book.id, 'knowledge'),
+                            },
+                            { type: 'separator' },
+                            {
+                              id: 'bk-cover',
+                              label: t('coverDesign'),
+                              icon: <Palette size={14} />,
+                              onSelect: () => setCoverModalBookId(book.id),
+                            },
+                            {
+                              id: 'bk-export',
+                              label: '导出 / 便携归档',
+                              icon: <Download size={14} />,
+                              onSelect: () => {
+                                openBook(book.id, 'chapters');
+                                setExportModalOpen(true);
+                              },
+                            },
+                            { type: 'separator' },
+                            {
+                              id: 'bk-delete',
+                              label: '永久删除作品',
+                              icon: <Trash2 size={14} />,
+                              danger: true,
+                              onSelect: () => {
+                                openConfirm({
+                                  title: '删除作品',
+                                  message: `确定从本地书房永久删除《${book.title}》吗？该作品的正文、设定与本地数据库将被移除，且无法撤销。`,
+                                  confirmText: '确认删除',
+                                  danger: true,
+                                  onConfirm: () => deleteBook(book.id),
+                                });
+                              },
+                            },
+                          ],
+                        });
+                      }}
                     >
                       <div className="book-card-cover-wrap">
                         <BookCoverArt book={book} height={132} />

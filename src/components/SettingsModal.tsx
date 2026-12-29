@@ -1361,7 +1361,7 @@ export function SettingsModal() {
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <strong className="about-brand-name">砚台 · Inkwell Studio</strong>
                       <span className="badge badge-accent">
-                        v{nativeAppInfo?.version ?? '0.2.0'}
+                        v{nativeAppInfo?.version ?? '0.2.1'}
                       </span>
                       <span className="badge badge-sage">GPL-3.0</span>
                     </div>

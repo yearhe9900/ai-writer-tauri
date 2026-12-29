@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   BookMarked,
+  Copy,
   FilePlus2,
   FileText,
   Lock,
@@ -14,6 +15,11 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import {
+  ContextMenuItem,
+  copyToClipboard,
+  openContextMenu,
+} from '../components/ContextMenu';
 import { BookProject, MaterialRole } from '../types/novel';
 import { searchKnowledgeLocal } from '../services/mockApi';
 import { backendClient, extractBackendError, isTauriRuntime } from '../services/client';
@@ -457,6 +463,71 @@ export function KnowledgeView({ book }: Props) {
                     onClick={() => {
                       setSelectedDocId(doc.id);
                       setRightMode('doc');
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setSelectedDocId(doc.id);
+                      setRightMode('doc');
+                      const items: ContextMenuItem[] = [
+                        {
+                          id: 'kb-open',
+                          label: doc.materialRole === 'author-material' ? '打开编辑' : '打开查看',
+                          icon: <FileText size={14} />,
+                          onSelect: () => {
+                            setSelectedDocId(doc.id);
+                            setRightMode('doc');
+                          },
+                        },
+                        {
+                          id: 'kb-ai',
+                          label: 'AI 整理与提问',
+                          icon: <Sparkles size={14} />,
+                          accent: true,
+                          onSelect: () => {
+                            openAssistantForKnowledgeQa(
+                              book.id,
+                              scopeChapter,
+                              true,
+                              `请帮我梳理知识库文档《${doc.title}》的核心设定要点，并指出与当前作品可能需要注意的衔接细节。`,
+                            );
+                          },
+                        },
+                        {
+                          id: 'kb-copy',
+                          label: '复制资料全文',
+                          icon: <Copy size={14} />,
+                          disabled: !doc.content.trim(),
+                          onSelect: async () => {
+                            await copyToClipboard(doc.content, `《${doc.title}》`);
+                          },
+                        },
+                      ];
+                      if (doc.materialRole === 'author-material') {
+                        items.push(
+                          { type: 'separator' },
+                          {
+                            id: 'kb-delete',
+                            label: '删除资料',
+                            icon: <Trash2 size={14} />,
+                            danger: true,
+                            onSelect: () => {
+                              openConfirm({
+                                title: `删除资料《${doc.title}》`,
+                                message: '删除后该资料及其检索分块将被移除，无法撤销。',
+                                confirmText: '确认删除',
+                                danger: true,
+                                onConfirm: () => deleteKnowledgeDoc(book.id, doc.id),
+                              });
+                            },
+                          },
+                        );
+                      }
+                      openContextMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        title: doc.title,
+                        items,
+                      });
                     }}
                   >
                     <div className="list-row-title">

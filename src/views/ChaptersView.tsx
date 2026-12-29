@@ -2,28 +2,44 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AlignLeft,
+  BookOpen,
   Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ClipboardPaste,
   Copy,
+  Expand,
   FileLock2,
   History,
+  MessageSquare,
   MessageSquarePlus,
+  MessageSquareQuote,
   PanelRightClose,
   PanelRightOpen,
+  PenLine,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Scissors,
   Search,
+  SlidersHorizontal,
   Sparkles,
+  TextSelect,
   Trash2,
   Wand2,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
+import {
+  ContextMenuItem,
+  MOD_KEY,
+  copyToClipboard,
+  openContextMenu,
+  readFromClipboard,
+} from '../components/ContextMenu';
 import { isTauriRuntime } from '../services/client';
 import { BookProject } from '../types/novel';
 import { countChineseAndWords, formatShortDate } from '../utils/format';
@@ -87,6 +103,8 @@ export function ChaptersView({ book }: Props) {
     setStage,
     assistantOpen,
     setAssistantOpen,
+    clearAssistantFieldTarget,
+    sendAssistantMessage,
     openConfirm,
     pushToast,
   } = useAppStore();
@@ -261,16 +279,20 @@ export function ChaptersView({ book }: Props) {
   const applySelectionAction = async (
     action: 'continue' | 'polish' | 'expand' | 'dialogue' | 'custom',
     instruction?: string,
+    overrideRange?: { start: number; end: number },
   ) => {
-    if (!selectedText || isReadOnly) return;
+    const start = overrideRange?.start ?? selStart;
+    const end = overrideRange?.end ?? selEnd;
+    const targetText = end > start ? chapter.content.slice(start, end) : '';
+    if (!targetText || isReadOnly) return;
     setSelBusy(true);
     const followingAnchor =
-      action === 'continue' ? extractFollowingStopAnchor(chapter.content, selEnd) : undefined;
+      action === 'continue' ? extractFollowingStopAnchor(chapter.content, end) : undefined;
     const result = await runSelectionTool(
       book.id,
       chapter.chapterNumber,
       action,
-      selectedText,
+      targetText,
       instruction,
       followingAnchor,
     );
@@ -278,8 +300,8 @@ export function ChaptersView({ book }: Props) {
     if (!result) return;
     const next =
       action === 'continue'
-        ? applyContinuationInsert(chapter.content, selStart, selEnd, result)
-        : chapter.content.slice(0, selStart) + result + chapter.content.slice(selEnd);
+        ? applyContinuationInsert(chapter.content, start, end, result)
+        : chapter.content.slice(0, start) + result + chapter.content.slice(end);
     updateChapterContent(book.id, chapter.chapterNumber, next);
     setSelStart(0);
     setSelEnd(0);
@@ -295,6 +317,414 @@ export function ChaptersView({ book }: Props) {
           : '已应用选区改写（Mock）',
       'success',
     );
+  };
+
+  const askAssistantWithSnippet = (snippet: string) => {
+    if (!snippet.trim()) return;
+    clearAssistantFieldTarget();
+    setAssistantOpen(true);
+    void sendAssistantMessage(
+      `请结合《${book.title}》第 ${chapter.chapterNumber} 章的剧情与设定，帮我分析或提出优化建议：\n\n> ${snippet.slice(0, 1200)}`,
+    );
+  };
+
+  const handleEditorContextMenu = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    e.preventDefault();
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    setSelStart(start);
+    setSelEnd(end);
+    const liveSelected = end > start ? chapter.content.slice(start, end) : '';
+    const hasSel = liveSelected.length > 0;
+
+    if (isReadOnly) {
+      const items: ContextMenuItem[] = [];
+      if (hasSel) {
+        items.push(
+          {
+            id: 'ro-copy-sel',
+            label: '复制所选文字',
+            icon: <Copy size={14} />,
+            shortcut: `${MOD_KEY}C`,
+            onSelect: async () => {
+              await copyToClipboard(liveSelected, '所选文字');
+            },
+          },
+          {
+            id: 'ro-ask',
+            label: '向 AI 助手提问此段',
+            icon: <MessageSquare size={14} />,
+            accent: true,
+            onSelect: () => askAssistantWithSnippet(liveSelected),
+          },
+          { type: 'separator' },
+        );
+      }
+      items.push(
+        {
+          id: 'ro-copy-all',
+          label: '复制全章正文',
+          icon: <Copy size={14} />,
+          disabled: !chapter.content.trim(),
+          onSelect: async () => {
+            await copyToClipboard(chapter.content, `第 ${chapter.chapterNumber} 章正文`);
+          },
+        },
+        {
+          id: 'ro-find',
+          label: '查找内容',
+          icon: <Search size={14} />,
+          shortcut: `${MOD_KEY}F`,
+          onSelect: () => {
+            setFindOpen(true);
+            window.requestAnimationFrame(() => findInputRef.current?.focus());
+          },
+        },
+        { type: 'separator' },
+        {
+          id: 'ro-reopen',
+          label: '重新打开修改',
+          icon: <RotateCcw size={14} />,
+          onSelect: () => reopenChapter(book.id, chapter.chapterNumber),
+        },
+      );
+      openContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        title: hasSel ? `已选 ${liveSelected.length} 字（已定稿）` : `第 ${chapter.chapterNumber} 章 · 已定稿`,
+        items,
+      });
+      return;
+    }
+
+    if (hasSel) {
+      const range = { start, end };
+      const items: ContextMenuItem[] = [
+        { type: 'label', label: 'AI 选区精修' },
+        {
+          id: 'sel-continue',
+          label: '续写',
+          icon: <PenLine size={14} />,
+          disabled: selBusy,
+          onSelect: () => applySelectionAction('continue', undefined, range),
+        },
+        {
+          id: 'sel-polish',
+          label: '润色',
+          icon: <Sparkles size={14} />,
+          disabled: selBusy,
+          onSelect: () => applySelectionAction('polish', undefined, range),
+        },
+        {
+          id: 'sel-expand',
+          label: '扩写',
+          icon: <Expand size={14} />,
+          disabled: selBusy,
+          onSelect: () => applySelectionAction('expand', undefined, range),
+        },
+        {
+          id: 'sel-dialogue',
+          label: '对话化',
+          icon: <MessageSquareQuote size={14} />,
+          disabled: selBusy,
+          onSelect: () => applySelectionAction('dialogue', undefined, range),
+        },
+        {
+          id: 'sel-custom',
+          label: '按意见改…',
+          icon: <SlidersHorizontal size={14} />,
+          disabled: selBusy,
+          onSelect: () => {
+            setCustomSelOpen(true);
+            setAnnInputOpen(false);
+          },
+        },
+        {
+          id: 'sel-annotate',
+          label: '添加批注…',
+          icon: <MessageSquarePlus size={14} />,
+          accent: true,
+          onSelect: () => {
+            setAnnInputOpen(true);
+            setCustomSelOpen(false);
+          },
+        },
+        { type: 'separator' },
+        {
+          id: 'sel-ask-ai',
+          label: '向 AI 助手提问此段',
+          icon: <MessageSquare size={14} />,
+          onSelect: () => askAssistantWithSnippet(liveSelected),
+        },
+        { type: 'separator' },
+        {
+          id: 'sel-cut',
+          label: '剪切',
+          icon: <Scissors size={14} />,
+          shortcut: `${MOD_KEY}X`,
+          onSelect: async () => {
+            await copyToClipboard(liveSelected);
+            const next = chapter.content.slice(0, start) + chapter.content.slice(end);
+            updateChapterContent(book.id, chapter.chapterNumber, next);
+            setSelStart(start);
+            setSelEnd(start);
+            window.requestAnimationFrame(() => {
+              el.focus();
+              el.setSelectionRange(start, start);
+            });
+          },
+        },
+        {
+          id: 'sel-copy',
+          label: '复制',
+          icon: <Copy size={14} />,
+          shortcut: `${MOD_KEY}C`,
+          onSelect: async () => {
+            await copyToClipboard(liveSelected);
+          },
+        },
+        {
+          id: 'sel-paste',
+          label: '粘贴替换',
+          icon: <ClipboardPaste size={14} />,
+          shortcut: `${MOD_KEY}V`,
+          onSelect: async () => {
+            const clip = await readFromClipboard();
+            if (clip === null) return;
+            const next = chapter.content.slice(0, start) + clip + chapter.content.slice(end);
+            updateChapterContent(book.id, chapter.chapterNumber, next);
+            const caret = start + clip.length;
+            setSelStart(caret);
+            setSelEnd(caret);
+            window.requestAnimationFrame(() => {
+              el.focus();
+              el.setSelectionRange(caret, caret);
+            });
+          },
+        },
+        {
+          id: 'sel-all',
+          label: '全选',
+          icon: <TextSelect size={14} />,
+          shortcut: `${MOD_KEY}A`,
+          onSelect: () => {
+            el.focus();
+            el.select();
+            setSelStart(0);
+            setSelEnd(chapter.content.length);
+          },
+        },
+      ];
+      openContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        title: `已选 ${liveSelected.length} 字`,
+        items,
+      });
+      return;
+    }
+
+    const items: ContextMenuItem[] = [
+      { type: 'label', label: '章节创作' },
+      {
+        id: 'ed-draft',
+        label: chapter.content.trim() ? 'AI 续写本章' : 'AI 起草本章',
+        icon: <Sparkles size={14} />,
+        accent: true,
+        onSelect: () => {
+          void startDraftGeneration(
+            book.id,
+            chapter.chapterNumber,
+            settings.routing.drafting || settings.defaultModelId,
+            '',
+          );
+        },
+      },
+      {
+        id: 'ed-review',
+        label: '发起 AI 审稿',
+        icon: <Wand2 size={14} />,
+        disabled: !chapter.content.trim(),
+        onSelect: () => {
+          void startReviewGeneration(book.id, chapter.chapterNumber);
+        },
+      },
+      {
+        id: 'ed-indent',
+        label: '整理中文缩进',
+        icon: <AlignLeft size={14} />,
+        disabled: !chapter.content.trim(),
+        onSelect: () => {
+          const normalized = normalizeChineseParagraphIndent(chapter.content);
+          updateChapterContent(book.id, chapter.chapterNumber, normalized);
+          pushToast('已整理中文首行两字缩进', 'success');
+        },
+      },
+      {
+        id: 'ed-find',
+        label: '查找与替换',
+        icon: <Search size={14} />,
+        shortcut: `${MOD_KEY}F`,
+        onSelect: () => {
+          setFindOpen(true);
+          window.requestAnimationFrame(() => findInputRef.current?.focus());
+        },
+      },
+      {
+        id: 'ed-save',
+        label: '立即保存',
+        icon: <Save size={14} />,
+        shortcut: `${MOD_KEY}S`,
+        onSelect: () => void flushExplicitSave(book.id),
+      },
+      { type: 'separator' },
+      {
+        id: 'ed-paste',
+        label: '粘贴',
+        icon: <ClipboardPaste size={14} />,
+        shortcut: `${MOD_KEY}V`,
+        onSelect: async () => {
+          const clip = await readFromClipboard();
+          if (clip === null) return;
+          const next = chapter.content.slice(0, start) + clip + chapter.content.slice(end);
+          updateChapterContent(book.id, chapter.chapterNumber, next);
+          const caret = start + clip.length;
+          window.requestAnimationFrame(() => {
+            el.focus();
+            el.setSelectionRange(caret, caret);
+          });
+        },
+      },
+      {
+        id: 'ed-select-all',
+        label: '全选',
+        icon: <TextSelect size={14} />,
+        shortcut: `${MOD_KEY}A`,
+        disabled: !chapter.content.length,
+        onSelect: () => {
+          el.focus();
+          el.select();
+          setSelStart(0);
+          setSelEnd(chapter.content.length);
+        },
+      },
+      {
+        id: 'ed-copy-all',
+        label: '复制全章正文',
+        icon: <Copy size={14} />,
+        disabled: !chapter.content.trim(),
+        onSelect: async () => {
+          await copyToClipboard(chapter.content, `第 ${chapter.chapterNumber} 章正文`);
+        },
+      },
+    ];
+    openContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      title: `第 ${chapter.chapterNumber} 章 · ${chapter.title}`,
+      items,
+    });
+  };
+
+  const handleChapterRowContextMenu = (
+    e: React.MouseEvent,
+    ch: BookProject['chapters'][number],
+  ) => {
+    e.preventDefault();
+    const isFinal = ch.status === 'finalized';
+    const items: ContextMenuItem[] = [
+      {
+        id: 'ch-open',
+        label: '打开本章',
+        icon: <BookOpen size={14} />,
+        onSelect: () => {
+          setActiveChapterNumber(ch.chapterNumber);
+          setSelStart(0);
+          setSelEnd(0);
+          setAnnInputOpen(false);
+        },
+      },
+    ];
+    if (!isFinal) {
+      items.push(
+        {
+          id: 'ch-draft',
+          label: ch.content.trim() ? 'AI 续写本章' : 'AI 起草本章',
+          icon: <Sparkles size={14} />,
+          accent: true,
+          onSelect: () => {
+            setActiveChapterNumber(ch.chapterNumber);
+            void startDraftGeneration(
+              book.id,
+              ch.chapterNumber,
+              settings.routing.drafting || settings.defaultModelId,
+              '',
+            );
+          },
+        },
+        {
+          id: 'ch-review',
+          label: '发起 AI 审稿',
+          icon: <Wand2 size={14} />,
+          disabled: !ch.content.trim(),
+          onSelect: () => {
+            setActiveChapterNumber(ch.chapterNumber);
+            void startReviewGeneration(book.id, ch.chapterNumber);
+          },
+        },
+        {
+          id: 'ch-finalize',
+          label: '定稿本章',
+          icon: <CheckCheck size={14} />,
+          disabled: !ch.content.trim(),
+          onSelect: () => {
+            setActiveChapterNumber(ch.chapterNumber);
+            setFinalizeConfirmOpen(true);
+          },
+        },
+      );
+    } else {
+      items.push({
+        id: 'ch-reopen',
+        label: '重新打开修改',
+        icon: <RotateCcw size={14} />,
+        onSelect: () => reopenChapter(book.id, ch.chapterNumber),
+      });
+    }
+    items.push(
+      {
+        id: 'ch-copy',
+        label: '复制全章正文',
+        icon: <Copy size={14} />,
+        disabled: !ch.content.trim(),
+        onSelect: async () => {
+          await copyToClipboard(ch.content, `第 ${ch.chapterNumber} 章正文`);
+        },
+      },
+      { type: 'separator' },
+      {
+        id: 'ch-trash',
+        label: '移入回收站',
+        icon: <Trash2 size={14} />,
+        danger: true,
+        onSelect: () => {
+          openConfirm({
+            title: `将第 ${ch.chapterNumber} 章移入回收站`,
+            message: '移入后可随时在底部「回收站」恢复该章内容与审稿记录。',
+            confirmText: '移入回收站',
+            danger: true,
+            onConfirm: () => trashChapter(book.id, ch.chapterNumber),
+          });
+        },
+      },
+    );
+    openContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      title: `第 ${ch.chapterNumber} 章 · ${ch.title}`,
+      items,
+    });
   };
 
   const selectedReviewCount = chapter.reviews.filter((r) => r.selected).length;
@@ -326,6 +756,7 @@ export function ChaptersView({ book }: Props) {
               <button
                 key={ch.id}
                 className={`list-row ${ch.chapterNumber === chapter.chapterNumber ? 'active' : ''}`}
+                onContextMenu={(e) => handleChapterRowContextMenu(e, ch)}
                 onClick={() => {
                   setActiveChapterNumber(ch.chapterNumber);
                   setSelStart(0);
@@ -902,40 +1333,44 @@ export function ChaptersView({ book }: Props) {
                 </div>
               )}
 
-              {selectedText && !isReadOnly && (
-                <div className="selection-bar">
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>
-                    已选 {selectedText.length} 字
-                  </span>
-                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('continue')}>续写</button>
-                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('polish')}>润色</button>
-                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('expand')}>扩写</button>
-                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('dialogue')}>对话化</button>
-                  <button className="btn btn-sm" onClick={() => setCustomSelOpen((v) => !v)}>按意见改</button>
-                  <button className="btn btn-primary btn-sm" onClick={() => setAnnInputOpen((v) => !v)}>
-                    <MessageSquarePlus size={12} />
-                    添加批注
-                  </button>
-                </div>
-              )}
-
               {customSelOpen && selectedText && (
-                <div className="card row" style={{ padding: 8, marginBottom: 12, background: 'var(--bg-elevated)' }}>
-                  <input
-                    className="input"
-                    style={{ fontSize: 12, padding: '4px 8px' }}
-                    placeholder="输入针对所选片段的修改指令…"
-                    value={customSelText}
-                    onChange={(e) => setCustomSelText(e.target.value)}
-                    autoFocus
-                  />
-                  <button
-                    className="btn btn-primary btn-sm"
-                    disabled={selBusy || !customSelText.trim()}
-                    onClick={() => applySelectionAction('custom', customSelText)}
-                  >
-                    应用
-                  </button>
+                <div className="card stack" style={{ padding: 10, marginBottom: 12, background: 'var(--bg-elevated)', gap: 8 }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    按意见改（已选 {selectedText.length} 字）：“{selectedText.slice(0, 48)}{selectedText.length > 48 ? '…' : ''}”
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    <input
+                      className="input"
+                      style={{ fontSize: 12, padding: '5px 8px' }}
+                      placeholder="输入针对所选片段的修改指令（Enter 应用，Esc 取消）…"
+                      value={customSelText}
+                      onChange={(e) => setCustomSelText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && customSelText.trim() && !selBusy) {
+                          e.preventDefault();
+                          void applySelectionAction('custom', customSelText);
+                        } else if (e.key === 'Escape') {
+                          setCustomSelOpen(false);
+                        }
+                      }}
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={selBusy || !customSelText.trim()}
+                      onClick={() => applySelectionAction('custom', customSelText)}
+                    >
+                      应用
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setCustomSelOpen(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -944,9 +1379,32 @@ export function ChaptersView({ book }: Props) {
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     引用：“{selectedText.slice(0, 60)}{selectedText.length > 60 ? '…' : ''}”
                   </div>
-                  <input className="input" placeholder="输入修改批注…" value={annComment} onChange={(e) => setAnnComment(e.target.value)} autoFocus />
+                  <input
+                    className="input"
+                    placeholder="输入修改批注（Enter 保存，Esc 取消）…"
+                    value={annComment}
+                    onChange={(e) => setAnnComment(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && annComment.trim()) {
+                        e.preventDefault();
+                        addAnnotation(book.id, chapter.chapterNumber, selectedText, annComment);
+                        setAnnComment('');
+                        setAnnInputOpen(false);
+                        setInspectorOpen(true);
+                        if (assistantOpen) {
+                          inspectorBeforeAssistantRef.current = true;
+                          setAssistantOpen(false);
+                        }
+                        setInspectorTab('annotations');
+                      } else if (e.key === 'Escape') {
+                        setAnnInputOpen(false);
+                      }
+                    }}
+                    autoFocus
+                  />
                   <div className="row">
                     <button
+                      type="button"
                       className="btn btn-primary btn-sm"
                       disabled={!annComment.trim()}
                       onClick={() => {
@@ -963,7 +1421,7 @@ export function ChaptersView({ book }: Props) {
                     >
                       保存批注
                     </button>
-                    <button className="btn btn-sm" onClick={() => setAnnInputOpen(false)}>取消</button>
+                    <button type="button" className="btn btn-sm" onClick={() => setAnnInputOpen(false)}>取消</button>
                   </div>
                 </div>
               )}
@@ -982,7 +1440,8 @@ export function ChaptersView({ book }: Props) {
                 style={{ fontSize: settings.fontSize }}
                 value={chapter.content}
                 readOnly={isReadOnly}
-                placeholder="在此落笔，或点击右上角“AI 起草”。Tab 插入两字缩进（先按 Esc 再按 Tab 可移出焦点）。"
+                placeholder="在此落笔，或点击右上角“AI 起草”。选中文本可右键精修或添加批注，Tab 插入两字缩进（先按 Esc 再按 Tab 可移出焦点）。"
+                onContextMenu={handleEditorContextMenu}
                 onChange={(e) => updateChapterContent(book.id, chapter.chapterNumber, e.target.value)}
                 onBlur={() => {
                   tabFocusModeRef.current = false;

@@ -17,6 +17,7 @@ import { WorkspaceStage } from './types/novel';
 import { TopBar } from './components/TopBar';
 import { AssistantSidebar } from './components/AssistantSidebar';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { ContextMenuHost } from './components/ContextMenu';
 import { ToastHost } from './components/ToastHost';
 import { CommandPalette } from './components/CommandPalette';
 import { RunDrawer } from './components/RunDrawer';
@@ -221,6 +222,7 @@ export default function App() {
       <RunDrawer />
       <CommandPalette />
       <ConfirmDialog />
+      <ContextMenuHost />
       <ToastHost />
     </div>
   );
