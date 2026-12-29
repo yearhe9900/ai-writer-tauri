@@ -1,11 +1,17 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  ArchiveRestore,
   ArrowRight,
   BookPlus,
+  Cpu,
   FileUp,
   FolderOpen,
+  GitBranch,
+  HardDrive,
+  Lock,
   Palette,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -28,12 +34,16 @@ const COVER_TONES: Array<{ key: BookProject['coverTone']; label: string }> = [
 export function LibraryView() {
   const {
     books,
+    settings,
     openBook,
     createBook,
     importNovelWithIntent,
     setCoverModalBookId,
     deleteBook,
     openConfirm,
+    setSettingsOpen,
+    setAssistantOpen,
+    clearAssistantFieldTarget,
     pushToast,
   } = useAppStore();
   const { t, tErr } = useT();
@@ -101,89 +111,213 @@ export function LibraryView() {
     return { totalWords, finalizedCount, openThreads, progress };
   }, [selectedBook]);
 
+  const defaultModel =
+    settings.models.find((m) => m.id === settings.defaultModelId) ?? settings.models[0] ?? null;
+
   return (
-    <div className="library-layout">
-      <main className="library-main">
-        <div className="library-header">
-          <div>
-            <h1 className="library-title">{t('libraryTitle')}</h1>
-            <p className="library-sub">{t('librarySub')}</p>
-          </div>
-          <div className="row">
-            <button className="btn" onClick={() => setImportOpen(true)}>
-              <FileUp size={15} />
-              {t('importBtn')}
-            </button>
-            <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-              <BookPlus size={15} />
-              {t('newBookBtn')}
-            </button>
-          </div>
-        </div>
+    <div className={books.length === 0 ? 'library-empty-layout' : 'library-layout'}>
+      {books.length === 0 ? (
+        <main className="library-empty-stage">
+          <div className="library-empty-ambient" aria-hidden="true" />
+          <div className="library-empty-inner">
+            <div className="library-empty-hero">
+              <div className="library-empty-seal" aria-hidden="true">
+                <span className="library-empty-seal-char">砚</span>
+                <span className="library-empty-seal-stamp">墨</span>
+              </div>
+              <div className="library-empty-eyebrow">
+                INKWELL STUDIO · 本地优先长篇写作工作台
+              </div>
+              <h1 className="library-empty-headline">
+                {t('lockHeadline1')}
+                <span>{t('lockHeadline2')}</span>
+              </h1>
+              <p className="library-empty-lead">
+                书案尚空，静待开卷。所有作品、设定与知识库均保存在本机，AI 仅在你的架构、视角边界与段落确认之内协助落笔。
+              </p>
+            </div>
 
-        <div className="library-toolbar">
-          <div className="search-box">
-            <Search size={15} />
-            <input
-              className="input"
-              placeholder={t('searchBooks')}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            共 {filtered.length} 部作品
-          </span>
-        </div>
+            <div className="library-empty-cards">
+              <button
+                type="button"
+                className="library-start-card primary"
+                onClick={() => setCreateOpen(true)}
+              >
+                <div className="library-start-icon primary">
+                  <BookPlus size={20} />
+                </div>
+                <div className="library-start-title">新建一部作品</div>
+                <div className="library-start-desc">
+                  设定书名、题材与目标章数，从作品设定、蓝图到正文循序展开。
+                </div>
+                <div className="library-start-cta">
+                  立即开书
+                  <ArrowRight size={13} />
+                </div>
+              </button>
 
-        {filtered.length ? (
-          <div className="book-grid">
-            {filtered.map((book) => {
-              const words = book.chapters.reduce(
-                (acc, c) => acc + countChineseAndWords(c.content),
-                0,
-              );
-              const finalized = book.chapters.filter((c) => c.status === 'finalized').length;
-              return (
+              <button
+                type="button"
+                className="library-start-card"
+                onClick={() => {
+                  clearAssistantFieldTarget();
+                  setAssistantOpen(true);
+                }}
+              >
+                <div className="library-start-icon">
+                  <Sparkles size={20} />
+                </div>
+                <div className="library-start-title">让 AI 助手帮我开书</div>
+                <div className="library-start-desc">
+                  在右侧对话栏聊聊灵感，直接生成书名、一句话梗概与角色草图并自动入库。
+                </div>
+                <div className="library-start-cta">
+                  唤醒 AI 助手
+                  <ArrowRight size={13} />
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className="library-start-card"
+                onClick={() => setImportOpen(true)}
+              >
+                <div className="library-start-icon">
+                  <FileUp size={20} />
+                </div>
+                <div className="library-start-title">导入原稿 / 拆书学习</div>
+                <div className="library-start-desc">
+                  支持 .txt / .md / .epub 导入续写，或将参考书硬隔离提取脱敏文风。
+                </div>
+                <div className="library-start-cta">
+                  选择文档导入
+                  <ArrowRight size={13} />
+                </div>
+              </button>
+            </div>
+
+            <div className="library-empty-footer">
+              <div className="library-empty-pillars">
+                <span className="library-pillar-item">
+                  <HardDrive size={13} />
+                  本机 SQLite 离线存储
+                </span>
+                <span className="library-pillar-item">
+                  <Lock size={13} />
+                  视角信息差防剧透
+                </span>
+                <span className="library-pillar-item">
+                  <GitBranch size={13} />
+                  段落级差异修稿闭环
+                </span>
+              </div>
+
+              <div className="library-empty-utils">
                 <button
-                  key={book.id}
                   type="button"
-                  className={`book-card ${selectedBook?.id === book.id ? 'selected' : ''}`}
-                  title={`点击快速进入《${book.title}》正文写作`}
-                  onMouseEnter={() => setSelectedId(book.id)}
-                  onFocus={() => setSelectedId(book.id)}
-                  onClick={() => openBook(book.id, 'chapters')}
+                  className={`library-status-pill ${defaultModel ? 'ready' : 'pending'}`}
+                  onClick={() => setSettingsOpen(true)}
                 >
-                  <div className="book-card-cover-wrap">
-                    <BookCoverArt book={book} height={132} />
-                    <span className="book-card-enter-pill">
-                      进入写作
-                      <ArrowRight size={12} />
-                    </span>
-                  </div>
-                  <div className="book-card-body">
-                    <div className="book-card-sub">{book.subtitle || '暂无副标题'}</div>
-                    <div className="book-card-meta">
-                      <span>{words.toLocaleString()} 字</span>
-                      <span>
-                        定稿 {finalized}/{book.setup.targetChapters} 章
-                      </span>
-                    </div>
-                  </div>
+                  <Cpu size={13} />
+                  <span>
+                    {defaultModel
+                      ? `模型就绪：${defaultModel.name}`
+                      : '尚未配置 AI 模型 · 前往设置'}
+                  </span>
                 </button>
-              );
-            })}
+                <button
+                  type="button"
+                  className="library-util-link"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  <ArchiveRestore size={13} />
+                  从 .ainovel 归档恢复
+                </button>
+              </div>
+            </div>
           </div>
-        ) : (
-          <div className="empty-state card">
-            {books.length === 0
-              ? '书房暂无作品，点击右上角「新建作品」或「导入作品」开始创作。'
-              : '没有找到匹配的作品。试试清空搜索词，或点击右上角「新建作品」。'}
-          </div>
-        )}
-      </main>
+        </main>
+      ) : (
+        <>
+          <main className="library-main">
+            <div className="library-header">
+              <div>
+                <h1 className="library-title">{t('libraryTitle')}</h1>
+                <p className="library-sub">{t('librarySub')}</p>
+              </div>
+              <div className="row">
+                <button className="btn" onClick={() => setImportOpen(true)}>
+                  <FileUp size={15} />
+                  {t('importBtn')}
+                </button>
+                <button className="btn btn-primary" onClick={() => setCreateOpen(true)}>
+                  <BookPlus size={15} />
+                  {t('newBookBtn')}
+                </button>
+              </div>
+            </div>
 
-      <aside className="library-preview">
+            <div className="library-toolbar">
+              <div className="search-box">
+                <Search size={15} />
+                <input
+                  className="input"
+                  placeholder={t('searchBooks')}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                共 {filtered.length} 部作品
+              </span>
+            </div>
+
+            {filtered.length ? (
+              <div className="book-grid">
+                {filtered.map((book) => {
+                  const words = book.chapters.reduce(
+                    (acc, c) => acc + countChineseAndWords(c.content),
+                    0,
+                  );
+                  const finalized = book.chapters.filter((c) => c.status === 'finalized').length;
+                  return (
+                    <button
+                      key={book.id}
+                      type="button"
+                      className={`book-card ${selectedBook?.id === book.id ? 'selected' : ''}`}
+                      title={`点击快速进入《${book.title}》正文写作`}
+                      onMouseEnter={() => setSelectedId(book.id)}
+                      onFocus={() => setSelectedId(book.id)}
+                      onClick={() => openBook(book.id, 'chapters')}
+                    >
+                      <div className="book-card-cover-wrap">
+                        <BookCoverArt book={book} height={132} />
+                        <span className="book-card-enter-pill">
+                          进入写作
+                          <ArrowRight size={12} />
+                        </span>
+                      </div>
+                      <div className="book-card-body">
+                        <div className="book-card-sub">{book.subtitle || '暂无副标题'}</div>
+                        <div className="book-card-meta">
+                          <span>{words.toLocaleString()} 字</span>
+                          <span>
+                            定稿 {finalized}/{book.setup.targetChapters} 章
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="empty-state card">
+                没有找到匹配的作品。试试清空搜索词，或点击右上角「新建作品」。
+              </div>
+            )}
+          </main>
+
+          <aside className="library-preview">
         {selectedBook && stats ? (
           <>
             <BookCoverArt book={selectedBook} height={140} rounded />
@@ -289,10 +423,12 @@ export function LibraryView() {
               </button>
             </div>
           </>
-        ) : (
-          <div className="empty-state">选择左侧作品以预览概览与进度</div>
-        )}
-      </aside>
+            ) : (
+              <div className="empty-state">选择左侧作品以预览概览与进度</div>
+            )}
+          </aside>
+        </>
+      )}
 
       {createOpen && (
         <div className="overlay-backdrop" onClick={() => setCreateOpen(false)}>
