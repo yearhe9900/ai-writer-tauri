@@ -1,0 +1,1279 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  AlignLeft,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  FileLock2,
+  History,
+  MessageSquarePlus,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import { isTauriRuntime } from '../services/client';
+import { BookProject } from '../types/novel';
+import { countChineseAndWords, formatShortDate } from '../utils/format';
+import { extractMustAppearMarkers } from '../utils/storySecrets';
+import { locateQuoteRelaxed } from '../utils/quoteAnchor';
+import {
+  applyContinuationInsert,
+  extractFollowingStopAnchor,
+  findNonOverlappingMatches,
+  normalizeChineseParagraphIndent,
+} from '../utils/editorHelpers';
+
+interface Props {
+  book: BookProject;
+}
+
+const STATUS_LABEL = {
+  planned: { text: '待写', cls: 'badge-neutral' },
+  draft: { text: '草稿', cls: 'badge-accent' },
+  reopened: { text: '重开稿', cls: 'badge-ochre' },
+  finalized: { text: '已定稿', cls: 'badge-sage' },
+} as const;
+
+export function ChaptersView({ book }: Props) {
+  const {
+    settings,
+    activeChapterNumber,
+    setActiveChapterNumber,
+    ensureChapter,
+    updateChapterContent,
+    updateChapterTitle,
+    updateChapterBeatSheet,
+    finalizeChapter,
+    retryPostFinalizeStep,
+    reopenChapter,
+    trashChapter,
+    setTrashDrawerOpen,
+    restoreVersionAsDraft,
+    flushExplicitSave,
+    applyUnsavedCopy,
+    dismissUnsavedCopy,
+    toggleReviewSelected,
+    addAuthorReview,
+    reopenReviewIssue,
+    deleteReview,
+    addAnnotation,
+    regenerateAnnotationProposal,
+    deleteAnnotation,
+    startDraftGeneration,
+    startReviewGeneration,
+    startReviseGeneration,
+    startAnnotateBatch,
+    runSelectionTool,
+    pendingDiff,
+    allSkippedNotice,
+    dismissAllSkippedNotice,
+    setPendingDiffChoice,
+    setAllPendingDiffChoices,
+    acceptPendingDiff,
+    cancelPendingDiff,
+    setStage,
+    openConfirm,
+    pushToast,
+  } = useAppStore();
+
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<'review' | 'annotations' | 'versions'>('review');
+  const [customReviseNote, setCustomReviseNote] = useState('');
+  const [newReviewText, setNewReviewText] = useState('');
+  const [beatOpen, setBeatOpen] = useState(false);
+  const [skippedExpanded, setSkippedExpanded] = useState(true);
+  const [prevChapterReviewsOpen, setPrevChapterReviewsOpen] = useState(false);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [unsavedPreviewOpen, setUnsavedPreviewOpen] = useState(false);
+
+  const [selStart, setSelStart] = useState(0);
+  const [selEnd, setSelEnd] = useState(0);
+  const [selBusy, setSelBusy] = useState(false);
+  const [customSelOpen, setCustomSelOpen] = useState(false);
+  const [customSelText, setCustomSelText] = useState('');
+  const [annInputOpen, setAnnInputOpen] = useState(false);
+  const [annComment, setAnnComment] = useState('');
+
+  const [finalizeConfirmOpen, setFinalizeConfirmOpen] = useState(false);
+  const [simulatePostFail, setSimulatePostFail] = useState(false);
+  const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
+
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const tabFocusModeRef = useRef(false);
+
+  const chapter = useMemo(
+    () =>
+      book.chapters.find((c) => c.chapterNumber === activeChapterNumber) ??
+      book.chapters[0] ??
+      null,
+    [book.chapters, activeChapterNumber],
+  );
+
+  const isReadOnly = chapter?.status === 'finalized';
+  const wordCount = chapter ? countChineseAndWords(chapter.content) : 0;
+  const selectedText =
+    chapter && selEnd > selStart ? chapter.content.slice(selStart, selEnd) : '';
+
+  const mustAppear = useMemo(
+    () => (chapter ? extractMustAppearMarkers(book.setup.mustAppearRules, chapter.chapterNumber) : []),
+    [book.setup.mustAppearRules, chapter],
+  );
+
+  const laterStateFindings = useMemo(() => {
+    if (!chapter) return [];
+    return book.blueprintSuggestions.filter(
+      (s) => s.status === 'pending' && s.chapterNumber > chapter.chapterNumber && s.sourceFinalChapter <= chapter.chapterNumber,
+    );
+  }, [book.blueprintSuggestions, chapter]);
+
+  const findMatchSpans = useMemo(() => {
+    if (!chapter || !findQuery) return [];
+    return findNonOverlappingMatches(chapter.content, findQuery);
+  }, [chapter, findQuery]);
+
+  const findMatches = findMatchSpans.length;
+  const clampedMatchIdx = findMatches > 0 ? Math.min(activeMatchIdx, findMatches - 1) : 0;
+
+  const isDiffActive =
+    pendingDiff !== null && chapter !== null && pendingDiff.chapterNumber === chapter.chapterNumber;
+
+  const hasReviewDrift =
+    Boolean(chapter?.reviewedContentSnapshot) && chapter?.reviewedContentSnapshot !== chapter?.content;
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+  }, [findQuery, chapter?.chapterNumber]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFindOpen((v) => {
+          const next = !v;
+          if (next) {
+            window.requestAnimationFrame(() => findInputRef.current?.focus());
+          }
+          return next;
+        });
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void flushExplicitSave(book.id);
+      } else if (e.key === 'Escape' && findOpen) {
+        setFindOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [book.id, findOpen, flushExplicitSave]);
+
+  if (!chapter) {
+    return (
+      <div className="empty-state">
+        <p>当前作品还没有章节</p>
+        <button
+          className="btn btn-primary"
+          onClick={() => {
+            ensureChapter(book.id, 1);
+            setActiveChapterNumber(1);
+          }}
+        >
+          创建第 1 章
+        </button>
+      </div>
+    );
+  }
+
+  const locateQuote = (quote: string) => {
+    const el = editorRef.current;
+    if (!el || !quote) return;
+    const hit = locateQuoteRelaxed(chapter.content, quote);
+    if (!hit) {
+      pushToast('未在当前正文中唯一定位到该引用原文（可能已被修改或出现多处）', 'warn');
+      return;
+    }
+    el.focus();
+    el.setSelectionRange(hit.start, hit.end);
+    setSelStart(hit.start);
+    setSelEnd(hit.end);
+    const ratio = hit.start / Math.max(1, chapter.content.length);
+    el.scrollTop = Math.max(0, el.scrollHeight * ratio - 120);
+  };
+
+  const jumpToMatch = (targetIndex: number) => {
+    if (!findMatchSpans.length || !editorRef.current) return;
+    const wrapped = ((targetIndex % findMatchSpans.length) + findMatchSpans.length) % findMatchSpans.length;
+    setActiveMatchIdx(wrapped);
+    const span = findMatchSpans[wrapped];
+    const el = editorRef.current;
+    el.focus();
+    el.setSelectionRange(span.start, span.end);
+    setSelStart(span.start);
+    setSelEnd(span.end);
+    const ratio = span.start / Math.max(1, chapter.content.length);
+    el.scrollTop = Math.max(0, el.scrollHeight * ratio - 120);
+  };
+
+  const replaceCurrentMatch = () => {
+    if (isReadOnly || !findMatchSpans.length) return;
+    const span = findMatchSpans[clampedMatchIdx];
+    const next = chapter.content.slice(0, span.start) + replaceQuery + chapter.content.slice(span.end);
+    updateChapterContent(book.id, chapter.chapterNumber, next);
+    pushToast('已替换当前 1 处', 'success');
+  };
+
+  const applySelectionAction = async (
+    action: 'continue' | 'polish' | 'expand' | 'dialogue' | 'custom',
+    instruction?: string,
+  ) => {
+    if (!selectedText || isReadOnly) return;
+    setSelBusy(true);
+    const followingAnchor =
+      action === 'continue' ? extractFollowingStopAnchor(chapter.content, selEnd) : undefined;
+    const result = await runSelectionTool(
+      book.id,
+      chapter.chapterNumber,
+      action,
+      selectedText,
+      instruction,
+      followingAnchor,
+    );
+    setSelBusy(false);
+    if (!result) return;
+    const next =
+      action === 'continue'
+        ? applyContinuationInsert(chapter.content, selStart, selEnd, result)
+        : chapter.content.slice(0, selStart) + result + chapter.content.slice(selEnd);
+    updateChapterContent(book.id, chapter.chapterNumber, next);
+    setSelStart(0);
+    setSelEnd(0);
+    setCustomSelOpen(false);
+    setCustomSelText('');
+    pushToast(
+      action === 'continue'
+        ? isTauriRuntime()
+          ? '已衔接插入选区续写'
+          : '已衔接插入选区续写（Mock）'
+        : isTauriRuntime()
+          ? '已应用选区改写'
+          : '已应用选区改写（Mock）',
+      'success',
+    );
+  };
+
+  const selectedReviewCount = chapter.reviews.filter((r) => r.selected).length;
+  const openAnnCount = chapter.annotations.filter((a) => a.status === 'open').length;
+  const previewVersion = chapter.versions.find((v) => v.id === previewVersionId) ?? null;
+
+  return (
+    <div className={`chapter-studio ${inspectorOpen ? '' : 'no-inspector'}`}>
+      <div className="list-pane">
+        <div className="list-pane-header">
+          <strong style={{ fontSize: 13 }}>章节（{book.chapters.length}）</strong>
+          <button
+            className="btn btn-sm"
+            onClick={() => {
+              const nextNum = Math.max(0, ...book.chapters.map((c) => c.chapterNumber)) + 1;
+              ensureChapter(book.id, nextNum);
+              setActiveChapterNumber(nextNum);
+            }}
+          >
+            <Plus size={13} />
+            新章
+          </button>
+        </div>
+
+        <div className="list-pane-scroll">
+          {book.chapters.map((ch) => {
+            const st = STATUS_LABEL[ch.status];
+            return (
+              <button
+                key={ch.id}
+                className={`list-row ${ch.chapterNumber === chapter.chapterNumber ? 'active' : ''}`}
+                onClick={() => {
+                  setActiveChapterNumber(ch.chapterNumber);
+                  setSelStart(0);
+                  setSelEnd(0);
+                  setAnnInputOpen(false);
+                }}
+              >
+                <div className="list-row-title">
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {ch.chapterNumber}. {ch.title}
+                  </span>
+                  <span className={`badge ${st.cls}`}>{st.text}</span>
+                </div>
+                <div className="list-row-meta">
+                  <span>{countChineseAndWords(ch.content).toLocaleString()} 字</span>
+                  <span>
+                    {ch.reviews.filter((r) => !r.resolved).length > 0
+                      ? `${ch.reviews.filter((r) => !r.resolved).length} 条意见`
+                      : ch.versions.length > 0
+                        ? `${ch.versions.length} 版`
+                        : '—'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ padding: '10px 12px', borderTop: '1px solid var(--border-subtle)' }}>
+          <button
+            className="btn btn-ghost btn-sm"
+            style={{ width: '100%', justifyContent: 'space-between' }}
+            onClick={() => setTrashDrawerOpen(true)}
+          >
+            <span className="row" style={{ gap: 6 }}>
+              <Trash2 size={13} />
+              回收站
+            </span>
+            <span className="badge badge-neutral">{book.trash.length}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="editor-center">
+        <div className="editor-toolbar">
+          <div className="editor-toolbar-group">
+            <span className={`badge ${STATUS_LABEL[chapter.status].cls}`} style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+              {STATUS_LABEL[chapter.status].text}
+            </span>
+            <span className="editor-word-count">
+              {wordCount.toLocaleString()} / {book.setup.wordsPerChapter.toLocaleString()} 字
+            </span>
+            <span className="editor-toolbar-divider" />
+            <button
+              type="button"
+              className={`btn btn-ghost btn-icon btn-sm ${findOpen ? 'is-active' : ''}`}
+              onClick={() => setFindOpen((v) => !v)}
+              title="查找替换 (⌘F)"
+              aria-label="查找替换"
+            >
+              <Search size={14} />
+            </button>
+            {!isReadOnly && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  title="整理中文首行缩进（跳过分节线与标题行）"
+                  aria-label="整理缩进"
+                  onClick={() => {
+                    const formatted = normalizeChineseParagraphIndent(chapter.content);
+                    if (formatted === chapter.content) {
+                      pushToast('当前段落缩进已整齐，无需调整', 'info');
+                      return;
+                    }
+                    updateChapterContent(book.id, chapter.chapterNumber, formatted);
+                    pushToast('已整理中文首行缩进（跳过分节线与标题）', 'success');
+                  }}
+                >
+                  <AlignLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  title="立即保存并清理未保存留存 (⌘S)"
+                  aria-label="立即保存"
+                  onClick={() => void flushExplicitSave(book.id)}
+                >
+                  <Save size={14} />
+                </button>
+              </>
+            )}
+          </div>
+
+          <div className="editor-toolbar-group">
+            {isReadOnly ? (
+              <button type="button" className="btn btn-sm" style={{ whiteSpace: 'nowrap' }} onClick={() => reopenChapter(book.id, chapter.chapterNumber)}>
+                <RotateCcw size={13} />
+                重新打开修改
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() =>
+                    startDraftGeneration(
+                      book.id,
+                      chapter.chapterNumber,
+                      settings.routing.drafting || settings.defaultModelId,
+                      '',
+                    )
+                  }
+                >
+                  <Sparkles size={13} />
+                  {chapter.content.trim() ? 'AI 续写' : 'AI 起草'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  style={{ whiteSpace: 'nowrap' }}
+                  disabled={!chapter.content.trim()}
+                  onClick={() => setFinalizeConfirmOpen(true)}
+                >
+                  <CheckCheck size={13} />
+                  定稿
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              title="移入回收站"
+              aria-label="移入回收站"
+              onClick={() => {
+                openConfirm({
+                  title: '移入回收站',
+                  message: `将第 ${chapter.chapterNumber} 章移入回收站？之后仍可在回收站恢复为草稿。`,
+                  confirmText: '移入回收站',
+                  danger: true,
+                  onConfirm: () => trashChapter(book.id, chapter.chapterNumber),
+                });
+              }}
+            >
+              <Trash2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              onClick={() => setInspectorOpen((v) => !v)}
+              title={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
+              aria-label={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
+            >
+              {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+            </button>
+          </div>
+        </div>
+
+        {findOpen && (
+          <div className="find-bar">
+            <input
+              ref={findInputRef}
+              className="input"
+              style={{ width: 170, padding: '4px 8px' }}
+              placeholder="查找内容（Enter 下一处）…"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && findMatches > 0) {
+                  e.preventDefault();
+                  jumpToMatch(e.shiftKey ? clampedMatchIdx - 1 : clampedMatchIdx + 1);
+                } else if (e.key === 'Escape') {
+                  setFindOpen(false);
+                }
+              }}
+              autoFocus
+            />
+            <span style={{ fontSize: 12, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums', minWidth: 74 }}>
+              {findQuery ? (findMatches > 0 ? `第 ${clampedMatchIdx + 1} / ${findMatches} 处` : '无匹配') : '仅查当前章'}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              disabled={findMatches === 0}
+              onClick={() => jumpToMatch(clampedMatchIdx - 1)}
+              title="上一处 (Shift+Enter)"
+            >
+              <ChevronUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              disabled={findMatches === 0}
+              onClick={() => jumpToMatch(clampedMatchIdx + 1)}
+              title="下一处 (Enter)"
+            >
+              <ChevronDown size={14} />
+            </button>
+            {!isReadOnly && (
+              <>
+                <input
+                  className="input"
+                  style={{ width: 150, padding: '4px 8px' }}
+                  placeholder="替换为…"
+                  value={replaceQuery}
+                  onChange={(e) => setReplaceQuery(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!findQuery || findMatches === 0}
+                  onClick={replaceCurrentMatch}
+                >
+                  替换
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!findQuery || findMatches === 0}
+                  onClick={() => {
+                    const count = findMatches;
+                    updateChapterContent(book.id, chapter.chapterNumber, chapter.content.split(findQuery).join(replaceQuery));
+                    pushToast(`已替换 ${count} 处`, 'success');
+                  }}
+                >
+                  全部替换
+                </button>
+              </>
+            )}
+            <button type="button" className="btn btn-ghost btn-icon btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setFindOpen(false)}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        <div className="editor-scroll">
+          {isDiffActive && pendingDiff ? (
+            <div className="paper-sheet" style={{ padding: '28px 32px' }}>
+              <div className="row-between" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
+                <div>
+                  <h2 style={{ margin: 0, fontFamily: 'var(--font-serif)', fontSize: 20 }}>
+                    {pendingDiff.title}
+                  </h2>
+                  <p style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {pendingDiff.summary}
+                    {pendingDiff.driftFilteredCount ? `（审后漂移已过滤 ${pendingDiff.driftFilteredCount} 条失效意见）` : ''}
+                  </p>
+                </div>
+                <div className="row">
+                  <button className="btn btn-sm" onClick={() => setAllPendingDiffChoices('original')}>全留原稿</button>
+                  <button className="btn btn-sm" onClick={() => setAllPendingDiffChoices('revised')}>全用修订</button>
+                  <button className="btn btn-sm" onClick={cancelPendingDiff}>取消</button>
+                  <button className="btn btn-primary btn-sm" onClick={() => acceptPendingDiff()}>
+                    <Check size={13} />
+                    应用合并并自动复查
+                  </button>
+                </div>
+              </div>
+
+              {pendingDiff.skippedNotes && pendingDiff.skippedNotes.length > 0 && (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    border: '1px solid rgba(168, 107, 36, 0.35)',
+                    background: 'var(--ochre-soft)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ padding: 0, height: 'auto', color: 'var(--ochre)' }}
+                    onClick={() => setSkippedExpanded((v) => !v)}
+                  >
+                    {skippedExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <strong>有 {pendingDiff.skippedNotes.length} 条意见这次没改（作者意见禁止跳过）</strong>
+                  </button>
+                  {skippedExpanded && (
+                    <div className="stack" style={{ marginTop: 8, gap: 6 }}>
+                      {pendingDiff.skippedNotes.map((sk) => (
+                        <div key={sk.id} style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                          <span className="badge badge-neutral" style={{ marginRight: 6 }}>{sk.category}</span>
+                          {sk.summary} — <span style={{ color: 'var(--text-secondary)' }}>原因：{sk.reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {pendingDiff.blocks.map((block) => {
+                if (block.kind === 'same') {
+                  return (
+                    <div
+                      key={block.id}
+                      style={{
+                        padding: '8px 12px',
+                        fontFamily: 'var(--font-serif)',
+                        fontSize: settings.fontSize - 1,
+                        lineHeight: 1.8,
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      <span className="badge badge-neutral" style={{ fontSize: 10, marginRight: 6 }}>
+                        P{block.paragraphIndex ?? '·'} 未动
+                      </span>
+                      {block.original}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={block.id} className="diff-block">
+                    <div className="row-between" style={{ marginBottom: 8 }}>
+                      <span className="badge badge-ochre">
+                        P{block.paragraphIndex ?? '·'} ·{' '}
+                        {block.kind === 'added' ? '新增段落' : block.kind === 'removed' ? '删除段落' : '局部补丁'}
+                      </span>
+                      <div className="row">
+                        <button
+                          className={`btn btn-sm ${block.choice === 'original' ? 'btn-primary' : ''}`}
+                          onClick={() => setPendingDiffChoice(block.id, 'original')}
+                        >
+                          保留原稿
+                        </button>
+                        <button
+                          className={`btn btn-sm ${block.choice === 'revised' ? 'btn-primary' : ''}`}
+                          onClick={() => setPendingDiffChoice(block.id, 'revised')}
+                        >
+                          采用修订
+                        </button>
+                      </div>
+                    </div>
+                    {block.original && <div className="diff-del">{block.original}</div>}
+                    {block.revised && <div className="diff-add">{block.revised}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="paper-sheet">
+              {book.unsavedCopy && (() => {
+                const uc = book.unsavedCopy;
+                const ucChapter = book.chapters.find((c) => c.chapterNumber === uc.chapterNumber);
+                const canRestoreInPlace =
+                  Boolean(ucChapter) &&
+                  ucChapter?.status !== 'finalized' &&
+                  (uc.baseContent === undefined || uc.baseContent === ucChapter?.content);
+                return (
+                  <div
+                    className="stack"
+                    style={{
+                      gap: 8,
+                      marginBottom: 14,
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid rgba(168, 107, 36, 0.35)',
+                      background: 'var(--ochre-soft)',
+                    }}
+                  >
+                    <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ fontSize: 12, color: 'var(--ochre)' }}>
+                        <strong>
+                          检测到第 {uc.chapterNumber} 章的未保存留存（{formatShortDate(uc.savedAt)}）
+                        </strong>
+                        <span style={{ marginLeft: 6, color: 'var(--text-secondary)' }}>
+                          {canRestoreInPlace
+                            ? '原稿未发生外部变动，可直接接回编辑器。'
+                            : '原稿已变动或已定稿，仅提供只读副本供查阅复制，绝不覆盖现稿。'}
+                        </span>
+                      </div>
+                      <div className="row" style={{ gap: 6 }}>
+                        {canRestoreInPlace && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => applyUnsavedCopy(book.id)}
+                          >
+                            接回正文
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setUnsavedPreviewOpen((v) => !v)}
+                        >
+                          {unsavedPreviewOpen ? '收起只读副本' : '查看只读副本'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(uc.content);
+                            pushToast('已复制未保存副本正文', 'info');
+                          }}
+                        >
+                          <Copy size={12} />
+                          复制
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => {
+                            setUnsavedPreviewOpen(false);
+                            dismissUnsavedCopy(book.id);
+                          }}
+                        >
+                          丢弃
+                        </button>
+                      </div>
+                    </div>
+
+                    {unsavedPreviewOpen && (
+                      <div className="stack" style={{ gap: 6 }}>
+                        <div
+                          style={{
+                            maxHeight: 180,
+                            overflowY: 'auto',
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            background: 'var(--bg-surface)',
+                            border: '1px solid var(--border-subtle)',
+                            fontFamily: 'var(--font-serif)',
+                            fontSize: 12.5,
+                            lineHeight: 1.75,
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          {uc.content || '（空正文）'}
+                        </div>
+                        {uc.openAnnotations && uc.openAnnotations.length > 0 && (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                            附带 {uc.openAnnotations.length} 条未执行批注：
+                            {uc.openAnnotations.map((a) => `「${a.comment}」`).join('、')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {allSkippedNotice &&
+                allSkippedNotice.bookId === book.id &&
+                allSkippedNotice.chapterNumber === chapter.chapterNumber && (
+                  <div
+                    className="stack"
+                    style={{
+                      gap: 8,
+                      marginBottom: 14,
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      border: '1px solid var(--border-strong)',
+                      background: 'var(--bg-elevated)',
+                    }}
+                  >
+                    <div className="row-between">
+                      <strong style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                        本次修稿核对后未修改正文（共 {allSkippedNotice.notes.length} 条理由）
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon btn-sm"
+                        onClick={dismissAllSkippedNotice}
+                        aria-label="关闭理由卡片"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    {allSkippedNotice.notes.map((sk) => (
+                      <div key={sk.id} style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                        <span className="badge badge-neutral" style={{ marginRight: 6 }}>{sk.category}</span>
+                        {sk.summary} — <strong>理由：</strong>{sk.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+              {isReadOnly && (
+                <div className="stack" style={{ gap: 8, marginBottom: 14 }}>
+                  <div className="row" style={{ fontSize: 12, color: 'var(--sage)', background: 'var(--sage-soft)', padding: '6px 12px', borderRadius: 6 }}>
+                    <FileLock2 size={14} />
+                    <span>本章已定稿（不可变只读快照）。如需修改请点击“重新打开修改”。</span>
+                  </div>
+
+                  {laterStateFindings.length > 0 && (
+                    <div className="row-between" style={{ fontSize: 12, color: 'var(--ochre)', background: 'var(--ochre-soft)', padding: '8px 12px', borderRadius: 6 }}>
+                      <span className="row">
+                        <AlertTriangle size={14} />
+                        后面 {laterStateFindings.length} 章还按旧状态写。
+                      </span>
+                      <button className="btn btn-sm" onClick={() => setStage('blueprints')}>
+                        看第 {laterStateFindings[0].chapterNumber} 章
+                      </button>
+                    </div>
+                  )}
+
+                  {chapter.postFinalizeSteps && chapter.postFinalizeSteps.length > 0 && (
+                    <div className="card" style={{ padding: '10px 12px', background: 'var(--bg-elevated)' }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                        定稿后处理流水线（失败不破坏正文，可单项重试）
+                      </div>
+                      <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        {chapter.postFinalizeSteps.map((st) => (
+                          <div key={st.key} className="row" style={{ gap: 4 }}>
+                            <span
+                              className={`badge ${
+                                st.status === 'done'
+                                  ? 'badge-sage'
+                                  : st.status === 'failed'
+                                    ? 'badge-vermilion'
+                                    : 'badge-neutral'
+                              }`}
+                              title={st.detail}
+                            >
+                              {st.label} · {st.status === 'done' ? '完成' : st.status === 'failed' ? '失败' : '跳过'}
+                            </span>
+                            {st.status === 'failed' && (
+                              <button
+                                className="btn btn-sm"
+                                style={{ height: 20, fontSize: 11, padding: '0 6px' }}
+                                onClick={() => retryPostFinalizeStep(book.id, chapter.chapterNumber, st.key)}
+                              >
+                                <RefreshCw size={10} />
+                                重试
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {mustAppear.length > 0 && !isReadOnly && (
+                <div style={{ fontSize: 12, background: 'var(--accent-soft)', color: 'var(--accent)', padding: '6px 10px', borderRadius: 6, marginBottom: 12 }}>
+                  <strong>本章必现：</strong>
+                  {mustAppear.join('；')}
+                </div>
+              )}
+
+              {!isReadOnly && (
+                <div style={{ marginBottom: 12 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ padding: 0, height: 'auto', fontSize: 12, color: 'var(--text-muted)' }}
+                    onClick={() => setBeatOpen((v) => !v)}
+                  >
+                    {beatOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    写前细纲（仅指导写稿，审稿时不视为已发生事实）
+                  </button>
+                  {beatOpen && (
+                    <textarea
+                      className="textarea"
+                      rows={3}
+                      style={{ marginTop: 6, fontSize: 12 }}
+                      placeholder="按节拍列出本章场景推进……"
+                      value={chapter.beatSheet ?? ''}
+                      onChange={(e) => updateChapterBeatSheet(book.id, chapter.chapterNumber, e.target.value)}
+                    />
+                  )}
+                </div>
+              )}
+
+              {selectedText && !isReadOnly && (
+                <div className="selection-bar">
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)', marginRight: 4 }}>
+                    已选 {selectedText.length} 字
+                  </span>
+                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('continue')}>续写</button>
+                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('polish')}>润色</button>
+                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('expand')}>扩写</button>
+                  <button className="btn btn-sm" disabled={selBusy} onClick={() => applySelectionAction('dialogue')}>对话化</button>
+                  <button className="btn btn-sm" onClick={() => setCustomSelOpen((v) => !v)}>按意见改</button>
+                  <button className="btn btn-primary btn-sm" onClick={() => setAnnInputOpen((v) => !v)}>
+                    <MessageSquarePlus size={12} />
+                    添加批注
+                  </button>
+                </div>
+              )}
+
+              {customSelOpen && selectedText && (
+                <div className="card row" style={{ padding: 8, marginBottom: 12, background: 'var(--bg-elevated)' }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 12, padding: '4px 8px' }}
+                    placeholder="输入针对所选片段的修改指令…"
+                    value={customSelText}
+                    onChange={(e) => setCustomSelText(e.target.value)}
+                    autoFocus
+                  />
+                  <button
+                    className="btn btn-primary btn-sm"
+                    disabled={selBusy || !customSelText.trim()}
+                    onClick={() => applySelectionAction('custom', customSelText)}
+                  >
+                    应用
+                  </button>
+                </div>
+              )}
+
+              {annInputOpen && selectedText && (
+                <div className="card stack" style={{ padding: 12, marginBottom: 14, background: 'var(--bg-elevated)', gap: 8 }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    引用：“{selectedText.slice(0, 60)}{selectedText.length > 60 ? '…' : ''}”
+                  </div>
+                  <input className="input" placeholder="输入修改批注…" value={annComment} onChange={(e) => setAnnComment(e.target.value)} autoFocus />
+                  <div className="row">
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={!annComment.trim()}
+                      onClick={() => {
+                        addAnnotation(book.id, chapter.chapterNumber, selectedText, annComment);
+                        setAnnComment('');
+                        setAnnInputOpen(false);
+                        setInspectorOpen(true);
+                        setInspectorTab('annotations');
+                      }}
+                    >
+                      保存批注
+                    </button>
+                    <button className="btn btn-sm" onClick={() => setAnnInputOpen(false)}>取消</button>
+                  </div>
+                </div>
+              )}
+
+              <input
+                className="chapter-title-input"
+                value={chapter.title}
+                readOnly={isReadOnly}
+                onChange={(e) => updateChapterTitle(book.id, chapter.chapterNumber, e.target.value)}
+                placeholder="章节标题"
+              />
+
+              <textarea
+                ref={editorRef}
+                className="prose-textarea"
+                style={{ fontSize: settings.fontSize }}
+                value={chapter.content}
+                readOnly={isReadOnly}
+                placeholder="在此落笔，或点击右上角“AI 起草”。Tab 插入两字缩进（先按 Esc 再按 Tab 可移出焦点）。"
+                onChange={(e) => updateChapterContent(book.id, chapter.chapterNumber, e.target.value)}
+                onBlur={() => {
+                  tabFocusModeRef.current = false;
+                }}
+                onSelect={(e) => {
+                  const target = e.currentTarget;
+                  setSelStart(target.selectionStart ?? 0);
+                  setSelEnd(target.selectionEnd ?? 0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    tabFocusModeRef.current = true;
+                    return;
+                  }
+                  if (e.key === 'Tab' && !isReadOnly) {
+                    if (tabFocusModeRef.current) {
+                      tabFocusModeRef.current = false;
+                      return; // 允许键盘焦点正常移出编辑区
+                    }
+                    e.preventDefault();
+                    const el = e.currentTarget;
+                    const start = el.selectionStart;
+                    const end = el.selectionEnd;
+                    const next = chapter.content.slice(0, start) + '　　' + chapter.content.slice(end);
+                    updateChapterContent(book.id, chapter.chapterNumber, next);
+                    window.requestAnimationFrame(() => {
+                      el.selectionStart = el.selectionEnd = start + 2;
+                    });
+                    return;
+                  }
+                  tabFocusModeRef.current = false;
+                }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {inspectorOpen && (
+        <aside className="inspector-pane">
+          <div className="tabs">
+            <button className={`tab-btn ${inspectorTab === 'review' ? 'active' : ''}`} onClick={() => setInspectorTab('review')}>
+              <Wand2 size={13} />
+              审稿 ({chapter.reviews.filter((r) => !r.resolved).length})
+            </button>
+            <button className={`tab-btn ${inspectorTab === 'annotations' ? 'active' : ''}`} onClick={() => setInspectorTab('annotations')}>
+              <MessageSquarePlus size={13} />
+              批注 ({openAnnCount})
+            </button>
+            <button className={`tab-btn ${inspectorTab === 'versions' ? 'active' : ''}`} onClick={() => setInspectorTab('versions')}>
+              <History size={13} />
+              版本 ({chapter.versions.length})
+            </button>
+          </div>
+
+          <div className="inspector-scroll">
+            {inspectorTab === 'review' && (
+              <>
+                {hasReviewDrift && !isReadOnly && (
+                  <div style={{ fontSize: 11, color: 'var(--ochre)', background: 'var(--ochre-soft)', padding: '6px 8px', borderRadius: 6 }}>
+                    检测到审后正文已改动（B ≠ A），修稿将自动过滤失效引文意见。
+                  </div>
+                )}
+
+                <button
+                  className="btn btn-sm"
+                  style={{ width: '100%' }}
+                  disabled={isReadOnly || !chapter.content.trim()}
+                  onClick={() => startReviewGeneration(book.id, chapter.chapterNumber)}
+                >
+                  <Sparkles size={13} />
+                  发起 AI 审稿
+                </button>
+
+                {!isReadOnly && (
+                  <div className="row">
+                    <input
+                      className="input"
+                      style={{ padding: '5px 8px', fontSize: 12 }}
+                      placeholder="补充作者意见（禁止跳过）…"
+                      value={newReviewText}
+                      onChange={(e) => setNewReviewText(e.target.value)}
+                    />
+                    <button
+                      className="btn btn-sm"
+                      disabled={!newReviewText.trim()}
+                      onClick={() => {
+                        addAuthorReview(book.id, chapter.chapterNumber, newReviewText, selectedText || undefined);
+                        setNewReviewText('');
+                      }}
+                    >
+                      添加
+                    </button>
+                  </div>
+                )}
+
+                {chapter.reviews
+                  .filter((r) => r.previousChapterSource === undefined)
+                  .map((r) => (
+                  <div key={r.id} className="issue-card" style={{ opacity: r.resolved ? 0.68 : 1 }}>
+                    <div className="row-between">
+                      <label className="row" style={{ gap: 6, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          disabled={isReadOnly || r.resolved}
+                          checked={r.selected}
+                          onChange={() => toggleReviewSelected(book.id, chapter.chapterNumber, r.id)}
+                        />
+                        <span className={`badge ${r.severity === 'high' ? 'badge-vermilion' : r.severity === 'medium' ? 'badge-ochre' : 'badge-neutral'}`}>
+                          {r.category}
+                        </span>
+                      </label>
+                      <button className="btn btn-ghost btn-icon btn-sm" style={{ width: 22, height: 22 }} onClick={() => deleteReview(book.id, chapter.chapterNumber, r.id)}>
+                        <X size={12} />
+                      </button>
+                    </div>
+                    <div style={{ fontSize: 12, lineHeight: 1.5 }}>{r.summary}</div>
+                    {r.quote && (
+                      <button className="issue-quote" onClick={() => locateQuote(r.quote!)}>
+                        “{r.quote}”
+                      </button>
+                    )}
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>建议：{r.suggestion}</div>
+                    {r.recheckStatus && (
+                      <div className="row-between" style={{ marginTop: 2 }}>
+                        <span className={`badge ${r.recheckStatus === 'fixed' ? 'badge-sage' : r.recheckStatus === 'unfixed' ? 'badge-vermilion' : 'badge-ochre'}`}>
+                          自动复查：{r.recheckStatus === 'fixed' ? '已改好' : r.recheckStatus === 'unfixed' ? '没改好' : '说不准'}
+                        </span>
+                        {r.resolved && (
+                          <button
+                            className="btn btn-ghost btn-sm"
+                            style={{ fontSize: 11, height: 20, padding: '0 4px' }}
+                            onClick={() => reopenReviewIssue(book.id, chapter.chapterNumber, r.id)}
+                          >
+                            重开意见
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+
+                {(() => {
+                  const prevIssues = chapter.reviews.filter((r) => r.previousChapterSource !== undefined);
+                  if (!prevIssues.length) return null;
+                  return (
+                    <div className="card stack" style={{ padding: '8px 10px', gap: 6, background: 'var(--bg-elevated)' }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ padding: 0, height: 'auto', justifyContent: 'flex-start', fontSize: 11.5, color: 'var(--text-muted)' }}
+                        onClick={() => setPrevChapterReviewsOpen((v) => !v)}
+                      >
+                        {prevChapterReviewsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        有 {prevIssues.length} 条意见引自上一章，已自动折叠（不计入本章修稿）
+                      </button>
+                      {prevChapterReviewsOpen &&
+                        prevIssues.map((r) => (
+                          <div key={r.id} style={{ fontSize: 11.5, color: 'var(--text-secondary)', borderTop: '1px solid var(--border-subtle)', paddingTop: 6 }}>
+                            <div className="row-between">
+                              <span className="badge badge-neutral">引自第 {r.previousChapterSource} 章</span>
+                              <button className="btn btn-ghost btn-icon btn-sm" style={{ width: 20, height: 20 }} onClick={() => deleteReview(book.id, chapter.chapterNumber, r.id)}>
+                                <X size={11} />
+                              </button>
+                            </div>
+                            <div style={{ marginTop: 4 }}>{r.summary}</div>
+                            {r.quote && <div style={{ color: 'var(--text-muted)', marginTop: 2 }}>“{r.quote}”</div>}
+                          </div>
+                        ))}
+                    </div>
+                  );
+                })()}
+
+                {!isReadOnly && (
+                  <div className="stack" style={{ marginTop: 4, paddingTop: 10, borderTop: '1px solid var(--border-subtle)', gap: 8 }}>
+                    <textarea className="textarea" rows={2} placeholder="整体修稿要求（可选）…" value={customReviseNote} onChange={(e) => setCustomReviseNote(e.target.value)} />
+                    <button
+                      className="btn btn-primary btn-sm"
+                      disabled={selectedReviewCount === 0 && !customReviseNote.trim()}
+                      onClick={() => {
+                        startReviseGeneration(book.id, chapter.chapterNumber, customReviseNote);
+                        setCustomReviseNote('');
+                      }}
+                    >
+                      <Wand2 size={13} />
+                      生成段落补丁 ({selectedReviewCount})
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {inspectorTab === 'annotations' && (
+              <>
+                {openAnnCount > 0 && !isReadOnly && (
+                  <button className="btn btn-primary btn-sm" onClick={() => startAnnotateBatch(book.id, chapter.chapterNumber)}>
+                    <Sparkles size={13} />
+                    统一修改（{openAnnCount}）
+                  </button>
+                )}
+                {chapter.annotations.map((a) => (
+                  <div key={a.id} className="issue-card">
+                    <div className="row-between">
+                      <span className={`badge ${a.status === 'applied' ? 'badge-sage' : 'badge-ochre'}`}>
+                        {a.status === 'applied' ? '已应用' : '待处理'}
+                      </span>
+                      <div className="row">
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 22, fontSize: 11, padding: '0 5px' }}
+                          onClick={() => regenerateAnnotationProposal(book.id, chapter.chapterNumber, a.id)}
+                        >
+                          <RefreshCw size={11} />
+                          重生成
+                        </button>
+                        <button className="btn btn-ghost btn-icon btn-sm" style={{ width: 22, height: 22 }} onClick={() => deleteAnnotation(book.id, chapter.chapterNumber, a.id)}>
+                          <X size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <button className="issue-quote" onClick={() => locateQuote(a.quote)}>
+                      “{a.quote}”
+                    </button>
+                    <div style={{ fontSize: 12 }}>{a.comment}</div>
+                    {a.proposedText && (
+                      <div className="diff-add" style={{ fontSize: 11, marginTop: 2 }}>
+                        {a.proposedText}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
+
+            {inspectorTab === 'versions' &&
+              chapter.versions.map((v) => (
+                <div key={v.id} className="issue-card">
+                  <div className="row-between">
+                    <strong style={{ fontSize: 12 }}>{v.label}</strong>
+                    <span className="badge badge-neutral">{formatShortDate(v.createdAt)}</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {v.wordCount.toLocaleString()} 字 · {v.kind === 'replaced-final' ? '只读历史定稿' : v.kind === 'finalized' ? '当前定稿' : '历史稿件'}
+                  </div>
+                  <div className="row">
+                    <button className="btn btn-sm" onClick={() => setPreviewVersionId(v.id)}>预览</button>
+                    <button className="btn btn-sm" onClick={() => restoreVersionAsDraft(book.id, chapter.chapterNumber, v.id)}>回退为草稿</button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        </aside>
+      )}
+
+      {finalizeConfirmOpen && (
+        <div className="overlay-backdrop" onClick={() => setFinalizeConfirmOpen(false)}>
+          <div className="modal-panel" style={{ width: 480 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="modal-title">{chapter.status === 'reopened' ? '替换定稿影响清单' : '确认定稿'}</h3>
+              <button className="btn btn-ghost btn-icon btn-sm" onClick={() => setFinalizeConfirmOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body stack">
+              <p style={{ margin: 0, fontSize: 13 }}>
+                即将执行定稿流水线：知识库入库 → 生成摘要 → 更新角色状态 → 自动触发后续蓝图 state-check。
+              </p>
+              <label className="row" style={{ fontSize: 12, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={simulatePostFail}
+                  onChange={(e) => setSimulatePostFail(e.target.checked)}
+                />
+                模拟“更新角色状态”步骤失败（演示正文已安全保存且可单项重试）
+              </label>
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setFinalizeConfirmOpen(false)}>取消</button>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  finalizeChapter(book.id, chapter.chapterNumber, simulatePostFail);
+                  setFinalizeConfirmOpen(false);
+                }}
+              >
+                确认定稿
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {previewVersion && (
+        <div className="overlay-backdrop" onClick={() => setPreviewVersionId(null)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="modal-title">{previewVersion.label}（只读预览）</h3>
+              <button className="btn btn-ghost btn-icon btn-sm" onClick={() => setPreviewVersionId(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div style={{ fontFamily: 'var(--font-serif)', whiteSpace: 'pre-wrap', lineHeight: 1.9, fontSize: 15 }}>
+                {previewVersion.content}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setPreviewVersionId(null)}>关闭</button>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  restoreVersionAsDraft(book.id, chapter.chapterNumber, previewVersion.id);
+                  setPreviewVersionId(null);
+                }}
+              >
+                回退此版本为草稿
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

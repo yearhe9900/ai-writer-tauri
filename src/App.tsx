@@ -1,51 +1,212 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { useEffect } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  BookMarked,
+  FileText,
+  GitBranch,
+  Layers,
+  Network,
+  SlidersHorizontal,
+  Sparkles,
+  Users,
+} from 'lucide-react';
+import { useAppStore } from './store/useAppStore';
+import { isTauriRuntime } from './services/client';
+import { I18nKey, useT } from './i18n';
+import { WorkspaceStage } from './types/novel';
+import { TopBar } from './components/TopBar';
+import { AssistantSidebar } from './components/AssistantSidebar';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ToastHost } from './components/ToastHost';
+import { CommandPalette } from './components/CommandPalette';
+import { RunDrawer } from './components/RunDrawer';
+import { SettingsModal } from './components/SettingsModal';
+import { TrashDrawer } from './components/TrashDrawer';
+import { BlueprintRippleDialog } from './components/BlueprintRippleDialog';
+import { BatchDraftModal } from './components/BatchDraftModal';
+import { ExportModal } from './components/ExportModal';
+import { CoverDesignerModal } from './components/CoverDesignerModal';
+import { LibraryView } from './views/LibraryView';
+import { LockView } from './views/LockView';
+import { SetupView } from './views/SetupView';
+import { ArchitectureView } from './views/ArchitectureView';
+import { CharactersView } from './views/CharactersView';
+import { ThreadsView } from './views/ThreadsView';
+import { BlueprintsView } from './views/BlueprintsView';
+import { PlotTreeView } from './views/PlotTreeView';
+import { ChaptersView } from './views/ChaptersView';
+import { KnowledgeView } from './views/KnowledgeView';
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+const NAV_ITEMS: Array<{
+  key: WorkspaceStage;
+  group: 'plan' | 'write';
+  labelKey: I18nKey;
+  icon: React.ReactNode;
+}> = [
+  { key: 'setup', group: 'plan', labelKey: 'navSetup', icon: <SlidersHorizontal size={15} /> },
+  { key: 'architecture', group: 'plan', labelKey: 'navArchitecture', icon: <Layers size={15} /> },
+  { key: 'characters', group: 'plan', labelKey: 'navCharacters', icon: <Users size={15} /> },
+  { key: 'threads', group: 'plan', labelKey: 'navThreads', icon: <GitBranch size={15} /> },
+  { key: 'blueprints', group: 'write', labelKey: 'navBlueprints', icon: <Sparkles size={15} /> },
+  { key: 'plot-tree', group: 'write', labelKey: 'navPlotTree', icon: <Network size={15} /> },
+  { key: 'chapters', group: 'write', labelKey: 'navChapters', icon: <FileText size={15} /> },
+  { key: 'knowledge', group: 'write', labelKey: 'navKnowledge', icon: <BookMarked size={15} /> },
+];
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+export default function App() {
+  const {
+    isLocked,
+    books,
+    activeBookId,
+    activeStage,
+    setStage,
+    settings,
+    setCommandOpen,
+    toggleAssistant,
+    bootstrapDesktop,
+  } = useAppStore();
+  const { t } = useT();
+
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      void bootstrapDesktop();
+    }
+  }, [bootstrapDesktop]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme);
+  }, [settings.theme]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('lang', settings.locale);
+    const appTitle = settings.locale === 'zh-CN' ? '砚台' : 'Inkwell Studio';
+    document.title = appTitle;
+    if (isTauriRuntime()) {
+      void getCurrentWindow().setTitle(appTitle).catch(() => {});
+    }
+  }, [settings.locale]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen(true);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        toggleAssistant();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setCommandOpen, toggleAssistant]);
+
+  const activeBook = books.find((b) => b.id === activeBookId) ?? null;
+
+  const getCount = (key: WorkspaceStage): string | null => {
+    if (!activeBook) return null;
+    if (key === 'characters') {
+      const pending = activeBook.characterProposals.filter((p) => p.status === 'pending').length;
+      return pending > 0 ? `+${pending}` : String(activeBook.characters.length);
+    }
+    if (key === 'threads')
+      return String(activeBook.threads.filter((t) => t.status !== 'resolved').length);
+    if (key === 'blueprints') return String(activeBook.blueprints.length);
+    if (key === 'chapters') return String(activeBook.chapters.length);
+    if (key === 'knowledge') return String(activeBook.knowledge.length);
+    if (key === 'architecture') {
+      const pending = activeBook.architecture.suggestions.filter((s) => s.status === 'pending').length;
+      return pending > 0 ? `+${pending}` : null;
+    }
+    return null;
+  };
+
+  if (settings.appLock.enabled && isLocked) {
+    return (
+      <>
+        <LockView />
+        <ToastHost />
+      </>
+    );
   }
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
+    <div className="app-shell">
+      <TopBar />
 
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
+      <div className="app-body">
+        <div className="app-main">
+          {activeBook ? (
+            <div className="workspace-layout">
+              <nav className="stage-rail" aria-label="创作流程">
+                <div className="rail-section-label">{t('groupPlan')}</div>
+                {NAV_ITEMS.filter((i) => i.group === 'plan').map((item) => {
+                  const count = getCount(item.key);
+                  return (
+                    <button
+                      key={item.key}
+                      className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                      onClick={() => setStage(item.key)}
+                    >
+                      <span className="rail-item-left">
+                        {item.icon}
+                        <span>{t(item.labelKey)}</span>
+                      </span>
+                      {count && <span className="rail-count">{count}</span>}
+                    </button>
+                  );
+                })}
+
+                <div className="rail-section-label" style={{ marginTop: 10 }}>
+                  {t('groupWrite')}
+                </div>
+                {NAV_ITEMS.filter((i) => i.group === 'write').map((item) => {
+                  const count = getCount(item.key);
+                  return (
+                    <button
+                      key={item.key}
+                      className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                      onClick={() => setStage(item.key)}
+                    >
+                      <span className="rail-item-left">
+                        {item.icon}
+                        <span>{t(item.labelKey)}</span>
+                      </span>
+                      {count && <span className="rail-count">{count}</span>}
+                    </button>
+                  );
+                })}
+              </nav>
+
+              <main className="workspace-content">
+                {activeStage === 'setup' && <SetupView book={activeBook} />}
+                {activeStage === 'architecture' && <ArchitectureView book={activeBook} />}
+                {activeStage === 'characters' && <CharactersView book={activeBook} />}
+                {activeStage === 'threads' && <ThreadsView book={activeBook} />}
+                {activeStage === 'blueprints' && <BlueprintsView book={activeBook} />}
+                {activeStage === 'plot-tree' && <PlotTreeView book={activeBook} />}
+                {activeStage === 'chapters' && <ChaptersView book={activeBook} />}
+                {activeStage === 'knowledge' && <KnowledgeView book={activeBook} />}
+              </main>
+
+              <TrashDrawer book={activeBook} />
+              <BlueprintRippleDialog book={activeBook} />
+              <BatchDraftModal book={activeBook} />
+              <ExportModal book={activeBook} />
+            </div>
+          ) : (
+            <LibraryView />
+          )}
+        </div>
+
+        <AssistantSidebar />
       </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
 
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+      <CoverDesignerModal />
+      <RunDrawer />
+      <SettingsModal />
+      <CommandPalette />
+      <ConfirmDialog />
+      <ToastHost />
+    </div>
   );
 }
-
-export default App;

@@ -1,10 +1,12 @@
 # ai-writer-tauri
 
-使用 **Tauri 2 + React + TypeScript** 复刻 [书童 Pagekin](https://github.com/EthanYoQ/Pagekin) 功能的本地优先 AI 长篇写作桌面应用。
+使用 **Tauri 2 + React + TypeScript** 独立设计实现的本地优先 AI 长篇写作桌面应用。
+
+> **定位说明**：本项目受 [书童 Pagekin](https://github.com/EthanYoQ/Pagekin) 等工具的产品思路启发，**非代码复刻或移植**，而是基于 Tauri 2 / Rust 生态从零进行架构设计与独立实现，严格规避 GPL-3.0 传染性协议。详细规范与排期见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 和 [docs/BACKEND_SCHEDULE.md](docs/BACKEND_SCHEDULE.md)。
 
 ## 状态
 
-- 当前进度：**脚手架初始化完成**（2026-12-28）
+- 当前进度：**脚手架初始化完成，架构规范已建立**（2026-12-28）
 - GitHub 私有仓库：`https://github.com/yearhe9900/ai-writer-tauri`
 
 ## 技术栈
@@ -26,6 +28,8 @@ npm run tauri dev
 npm run tauri build
 ```
 
-## 参考与协议提醒
+## 洁净室与协议原则
 
-- 功能参考自本地克隆的 `opensource/EthanYoQ-Pagekin`（GPL v3 协议）。本项目为私有仓库，如后续对外分发需留意 GPL v3 协议要求或保持独立重写。
+- **可学习思路，不直接复用源码**：可阅读 `opensource/EthanYoQ-Pagekin`（GPL-3.0）源码与设计文档以理解实现思路与边界处理，但严禁复制、粘贴、翻译或直接移植其源码、提示词模板、数据库 Schema、视觉资产、CSS Token 与品牌元素。
+- **独立实现**：所有 Rust 后端、前端组件、数据结构、提示词工程与 UI 设计均在本仓库内独立完成。
+- **依赖许可审查**：仅引入 MIT / Apache-2.0 / BSD / ISC / MPL-2.0（谨慎使用）等宽松协议的 crate 与 npm 包，避免 GPL / AGPL 依赖进入发布产物。
