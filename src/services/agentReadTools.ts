@@ -9,13 +9,22 @@ import {
   filterThreadsForDraftContext,
   partitionStorySecretsForChapter,
 } from '../utils/storySecrets';
+import {
+  selectRelevantWikiEntries,
+  WIKI_CATEGORY_LABELS,
+} from '../utils/wikiEngine';
 
-const READ_BLOCK_CLOSED_RE = /```inkwell-read\s*\n([\s\S]*?)```/gi;
-const READ_BLOCK_OPEN_RE = /```inkwell-read[\s\S]*$/i;
+const READ_BLOCK_CLOSED_RE = /```inkwell-read\s*([\s\S]*?)```/gi;
+const READ_XML_CLOSED_RE =
+  /(?:<tool_call>\s*)?<inkwell-read(?:\s[^>]*)?>([\s\S]*?)<\/inkwell-read>(?:\s*<\/tool_call>)?/gi;
+const TOOL_CALL_JSON_CLOSED_RE = /<tool_call>\s*([\s\S]*?)<\/tool_call>/gi;
+const READ_BLOCK_OPEN_RE =
+  /(?:```inkwell-read[\s\S]*$|(?:<tool_call>\s*)?<inkwell-read[\s\S]*$|<tool_call>\s*\{[\s\S]*$|<tool_call>\s*$)/i;
 
 const ALLOWED_READ_TOOLS = new Set<AgentReadToolType>([
   'read_chapter',
   'search_knowledge',
+  'read_wiki_entry',
   'get_character_state',
   'list_threads',
   'inspect_blueprints',
@@ -113,6 +122,29 @@ export function splitAssistantReadBlock(
     return '';
   });
 
+  // 兼容部分模型（如 MiMo / Qwen / DeepSeek）输出 XML 风格 <tool_call><inkwell-read>...</inkwell-read>
+  const xmlClosedRe = new RegExp(READ_XML_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(xmlClosedRe, (_, jsonBody: string) => {
+    calls.push(...normalizeReadCalls(jsonBody));
+    return '';
+  });
+
+  // 兼容模型直接把只读调用包在 <tool_call>{...}</tool_call> 内
+  const toolCallRe = new RegExp(TOOL_CALL_JSON_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(toolCallRe, (fullMatch: string, jsonBody: string) => {
+    const parsed = normalizeReadCalls(jsonBody);
+    if (parsed.length > 0) {
+      calls.push(...parsed);
+      return '';
+    }
+    return fullMatch;
+  });
+
+  // 清理残余的孤立 <tool_call> / </tool_call> 包装标签（当已解析出 calls 时）
+  if (calls.length > 0) {
+    cleaned = cleaned.replace(/<\/?tool_call>/gi, '');
+  }
+
   let pendingReadBlock = false;
   if (READ_BLOCK_OPEN_RE.test(cleaned)) {
     pendingReadBlock = isStreaming;
@@ -145,10 +177,11 @@ export function buildReadToolsProtocolPrompt(
     '支持的只读工具：',
     '1. `read_chapter`: `{ "chapterNumber": 正整数, "maxChars"?: 2400 }` — 读取指定章节摘要与正文片段（不可偷看大于当前写作章的未来定稿剧透）。',
     '2. `search_knowledge`: `{ "query": "检索词", "scopeChapter"?: 章号 }` — 分道检索创作资料与早于当前章的定稿（自动硬排除参考书 `reference`）。',
-    '3. `get_character_state`: `{ "name": "角色名或别名", "asOfChapter"?: 章号 }` — 获取角色截至指定章的物理/心理状态、人际关系与故事秘密知情边界。',
-    '4. `list_threads`: `{ "filter"?: "all"|"open"|"overdue", "currentChapter"?: 章号 }` — 列出线索（远期暗线自动剥离标题与导演意图）。',
-    '5. `inspect_blueprints`: `{ "startChapter": 1, "endChapter": 5 }` — 查看区间内章节蓝图、锁定状态与预警。',
-    '注意：仅在上下文信息确实不足时再调用 `inkwell-read`；已有足够信息时请直接作答。',
+    '3. `read_wiki_entry`: `{ "title"?: "词条名", "query"?: "关键词" }` — 打开「设定百科（LLM Wiki）」中已确认的完整词条正文及关联词条（零向量依赖，自动遵守生效章防剧透边界）。',
+    '4. `get_character_state`: `{ "name": "角色名或别名", "asOfChapter"?: 章号 }` — 获取角色截至指定章的物理/心理状态、人际关系与故事秘密知情边界。',
+    '5. `list_threads`: `{ "filter"?: "all"|"open"|"overdue", "currentChapter"?: 章号 }` — 列出线索（远期暗线自动剥离标题与导演意图）。',
+    '6. `inspect_blueprints`: `{ "startChapter": 1, "endChapter": 5 }` — 查看区间内章节蓝图、锁定状态与预警。',
+    '注意：仅在上下文信息确实不足时再调用 `inkwell-read`；已有足够信息时请直接作答。请严格使用 Markdown 代码块（```inkwell-read），不要使用 `<tool_call>` 或 XML 标签。',
   ].join('\n');
 }
 
@@ -389,6 +422,42 @@ export async function executeAgentReadTools(
           outputPreview: out.slice(0, 200),
         });
         blocks.push(`### [list_threads] filter=${filter}\n${out}`);
+        break;
+      }
+
+      case 'read_wiki_entry': {
+        const titleOrQuery = asString(p.title) || asString(p.query);
+        const allEntries = book.wiki?.entries ?? [];
+        const matched = selectRelevantWikiEntries(
+          allEntries,
+          titleOrQuery,
+          activeChapterNumber,
+          3,
+          true,
+        );
+        const out =
+          matched.length > 0
+            ? matched
+                .map((e) => {
+                  const cat = WIKI_CATEGORY_LABELS[e.category] ?? '设定';
+                  const rel =
+                    e.relatedTitles.length > 0
+                      ? `\n关联词条：${e.relatedTitles.join('、')}`
+                      : '';
+                  return `#### [${cat}] ${e.title}${e.aliases?.length ? `（别名：${e.aliases.join('、')}）` : ''}\n摘要：${e.summary}\n${e.content}${rel}`;
+                })
+                .join('\n\n')
+            : allEntries.length === 0
+              ? '当前作品尚未编译或创建设定百科词条。'
+              : `未在截至第 ${activeChapterNumber} 章的已确认设定百科中找到与「${titleOrQuery}」匹配的词条。`;
+        traces.push({
+          id: uid('tr'),
+          tool: 'read_wiki_entry',
+          label: `查阅设定百科「${titleOrQuery || '总览'}」`,
+          summary: `展开 ${matched.length} 条百科词条`,
+          outputPreview: out.slice(0, 220),
+        });
+        blocks.push(`### [read_wiki_entry] ${titleOrQuery}\n${out}`);
         break;
       }
 

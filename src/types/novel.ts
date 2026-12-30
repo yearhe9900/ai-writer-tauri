@@ -42,7 +42,18 @@ export type LlmProtocol =
   | 'openai-responses'
   | 'anthropic'
   | 'gemini'
-  | 'ollama';
+  | 'ollama'
+  | 'local-cli';
+
+export interface DetectedLocalCli {
+  id: string;
+  name: string;
+  preset: ModelConfig['providerPreset'];
+  binaryPath: string;
+  version: string;
+  defaultModel: string;
+  supportsModelList: boolean;
+}
 
 export type MaterialRole = 'author-material' | 'finalized-chapter' | 'reference';
 
@@ -388,6 +399,38 @@ export interface BookVolume {
   endChapter: number;
 }
 
+export type WikiCategory = 'location' | 'faction' | 'rule' | 'history' | 'concept' | 'other';
+
+export interface WikiEntry {
+  id: string;
+  title: string;
+  category: WikiCategory;
+  aliases?: string[];
+  summary: string;
+  content: string;
+  relatedTitles: string[];
+  sourceDocIds: string[];
+  asOfChapter?: number;
+  source: 'author' | 'ai';
+  confirmed: boolean;
+  updatedAt: string;
+}
+
+export interface WikiConflictNotice {
+  id: string;
+  topic: string;
+  description: string;
+  sourceDocTitles: string[];
+  resolved?: boolean;
+}
+
+export interface BookWikiState {
+  entries: WikiEntry[];
+  conflicts: WikiConflictNotice[];
+  lastCompiledAt?: string;
+  compiledDocHashes?: Record<string, string>;
+}
+
 export interface BookProject {
   id: string;
   title: string;
@@ -400,6 +443,7 @@ export interface BookProject {
   volumes?: BookVolume[];
   factLedger?: FactLedgerEntry[];
   keyItems?: KeyItemEntry[];
+  wiki?: BookWikiState;
   storySecrets: StorySecret[];
   architecture: BookArchitecture;
   characters: CharacterProfile[];
@@ -437,6 +481,13 @@ export interface ModelConfig {
     | 'opencode-go'
     | 'ollama'
     | 'lmstudio'
+    | 'antigravity-cli'
+    | 'opencode-cli'
+    | 'mimocode-cli'
+    | 'claude-cli'
+    | 'codex-cli'
+    | 'gemini-cli'
+    | 'custom-cli'
     | 'custom';
   protocol: LlmProtocol;
   baseUrl: string;
@@ -447,6 +498,7 @@ export interface ModelConfig {
   learnedContextWindow?: number;
   isDefault: boolean;
   isLocal: boolean;
+  enabled?: boolean;
   supportsEmbedding?: boolean;
   lastCheckStatus?: 'ok' | 'error';
   lastCheckMessage?: string;
@@ -506,7 +558,8 @@ export interface GenerationRun {
     | 'state-check'
     | 'annotate-batch'
     | 'selection'
-    | 'import';
+    | 'import'
+    | 'wiki-compile';
   title: string;
   modelName: string;
   status: RunStatus;
@@ -622,6 +675,7 @@ export type AssistantActionType =
 export type AgentReadToolType =
   | 'read_chapter'
   | 'search_knowledge'
+  | 'read_wiki_entry'
   | 'get_character_state'
   | 'list_threads'
   | 'inspect_blueprints';

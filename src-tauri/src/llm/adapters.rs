@@ -52,6 +52,7 @@ pub fn completion_url(model: &ModelConfig, api_key: Option<&str>) -> String {
                 model.model_name
             )
         }
+        LlmProtocol::LocalCli => model.base_url.trim().to_string(),
     }
 }
 
@@ -133,6 +134,7 @@ pub fn build_request_body(
             }
             body
         }
+        LlmProtocol::LocalCli => json!({ "model": model.model_name }),
     }
 }
 
@@ -311,6 +313,7 @@ pub fn extract_sse_parts(protocol: LlmProtocol, data_line: &str) -> SseDelta {
                 done: false,
             }
         }
+        LlmProtocol::LocalCli => SseDelta::default(),
     }
 }
 

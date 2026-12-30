@@ -12,6 +12,8 @@ pub enum LlmProtocol {
     Gemini,
     #[serde(rename = "ollama")]
     Ollama,
+    #[serde(rename = "local-cli")]
+    LocalCli,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -11,7 +11,8 @@ export interface BookHealthFinding {
     | 'unrevealed-secret'
     | 'empty-blueprint'
     | 'consumed-item-in-blueprint'
-    | 'unconfirmed-facts';
+    | 'unconfirmed-facts'
+    | 'wiki-conflict';
   title: string;
   detail: string;
   targetStage: WorkspaceStage;
@@ -180,6 +181,19 @@ export function runBookHealthAudit(book: BookProject): BookHealthFinding[] {
     });
   }
 
+  // 7. 设定百科（LLM Wiki）跨文档设定矛盾
+  const unresolvedWikiConflicts = (book.wiki?.conflicts ?? []).filter((c) => !c.resolved);
+  for (const conf of unresolvedWikiConflicts) {
+    findings.push({
+      id: `wiki-conflict-${conf.id}`,
+      severity: 'medium',
+      kind: 'wiki-conflict',
+      title: `设定百科发现跨资料矛盾：${conf.topic}`,
+      detail: `${conf.description}${conf.sourceDocTitles.length > 0 ? `（涉及：${conf.sourceDocTitles.join('、')}）` : ''}`,
+      targetStage: 'knowledge',
+    });
+  }
+
   const order = { high: 0, medium: 1, info: 2 };
   return findings.sort((a, b) => order[a.severity] - order[b.severity]);
 }
@@ -289,6 +303,16 @@ export function buildStoryBibleMarkdown(book: BookProject): string {
     }
   }
 
+  const confirmedWiki = (book.wiki?.entries ?? []).filter((e) => e.confirmed);
+  if (confirmedWiki.length > 0) {
+    lines.push('\n## 九、设定百科（LLM Wiki）');
+    for (const w of confirmedWiki) {
+      lines.push(`\n### ${w.title}${w.aliases && w.aliases.length > 0 ? `（${w.aliases.join('、')}）` : ''}`);
+      lines.push(`> ${w.summary}`);
+      lines.push(w.content);
+    }
+  }
+
   lines.push('\n## 章节蓝图索引');
   if (book.blueprints.length === 0) {
     lines.push('（暂无章节蓝图）');
@@ -301,4 +325,61 @@ export function buildStoryBibleMarkdown(book: BookProject): string {
   }
 
   return lines.join('\n');
+}
+
+/**
+ * 将作者勾选的「全书体检待办项」合并打包为结构化任务提示，交由 AI 写作助手批量查阅并生成可执行操作。
+ */
+export function buildBatchHealthTodoPrompt(
+  book: BookProject,
+  selectedFindings: BookHealthFinding[],
+): string {
+  if (selectedFindings.length === 0) return '';
+  const severityLabel = (s: BookHealthFinding['severity']) =>
+    s === 'high' ? '高优先' : s === 'medium' ? '提醒' : '建议';
+
+  const itemsText = selectedFindings
+    .map((f, idx) => {
+      const chHint = f.chapterNumber ? `（第 ${f.chapterNumber} 章）` : '';
+      return `${idx + 1}. [${severityLabel(f.severity)}] ${f.title}${chHint}\n   说明：${f.detail}`;
+    })
+    .join('\n');
+
+  const kinds = new Set(selectedFindings.map((f) => f.kind));
+  const hints: string[] = [];
+  if (kinds.has('empty-blueprint')) {
+    hints.push(
+      '对于「缺少蓝图目标与冲突」的章节：请先调用 `read_chapter` 阅读对应章节已有正文，再依据实际已写内容调用 `upsert_blueprint` 补齐该章的 title、goal、conflict、turningPoint 与 hook（不要编造与正文不符的情节）。',
+    );
+  }
+  if (kinds.has('dead-in-blueprint')) {
+    hints.push(
+      '对于「已死亡角色出现在后续蓝图」：请核查蓝图并用 `upsert_blueprint` 调整出场安排或明确标明回忆/提及，严禁复活已故角色。',
+    );
+  }
+  if (kinds.has('overdue-thread') || kinds.has('thread-beyond-target')) {
+    hints.push(
+      '对于伏笔逾期或超界：请结合进度评估是否应回收、顺延到期章或更新说明，并通过 `update_thread` 执行调整。',
+    );
+  }
+  if (kinds.has('unrevealed-secret')) {
+    hints.push(
+      '对于故事秘密知情名单为空：请先核对前文确认实际知情角色与起始章，仅在正文已有明确依据时调用 `update_story_secret` 登记，否则给出建议供我拍板。',
+    );
+  }
+  if (kinds.has('consumed-item-in-blueprint') || kinds.has('wiki-conflict')) {
+    hints.push(
+      '对于器物冲突或设定百科矛盾：请查阅相关资料与蓝图后，给出具体修正方案或通过工作台操作完成修订。',
+    );
+  }
+
+  return [
+    `请帮我批量办理《${book.title}》以下 ${selectedFindings.length} 项全书体检待办：`,
+    '',
+    itemsText,
+    '',
+    '办理要求：',
+    ...hints.map((h) => `- ${h}`),
+    '- 请尽量在一次回复中通过 `inkwell-action` 合并输出所有可执行的工作台修改（如需我决策取舍的事项，请用建议选项列出）；严禁修改已定稿正文。',
+  ].join('\n');
 }

@@ -38,6 +38,7 @@ import {
   StorySecret,
   TimelineEntry,
   WebDavConfig,
+  WikiEntry,
   WorkspaceStage,
   WritingSkill,
 } from '../types/novel';
@@ -106,6 +107,13 @@ import {
   formatAntiAiRulesForPrompt,
   resolveEffectiveAntiAiRuleIds,
 } from '../utils/antiAiRules';
+import {
+  buildMockWikiCompileJson,
+  buildWikiCompileMessages,
+  buildWikiIndexMarkdown,
+  computePendingWikiDocs,
+  parseAndMergeWikiCompile,
+} from '../utils/wikiEngine';
 import { partitionStorySecretsForChapter } from '../utils/storySecrets';
 import { translateErrorCode } from '../i18n';
 
@@ -287,6 +295,33 @@ function clearUnsavedMirrorTimer(bookId: string) {
   }
 }
 
+function toDesktopModelPayload(m: ModelConfig | null | undefined) {
+  if (!m) return null;
+  return {
+    id: m.id,
+    name: m.name,
+    protocol: m.protocol,
+    baseUrl: m.baseUrl,
+    modelName: m.modelName,
+    contextWindow: m.contextWindow,
+    isLocal: m.isLocal,
+  };
+}
+
+function resolveRetrievalModelsPayload(settings: AppSettings) {
+  const emb = settings.routing.embedding
+    ? settings.models.find((m) => m.id === settings.routing.embedding) ?? null
+    : null;
+  const rr = settings.routing.rerank
+    ? settings.models.find((m) => m.id === settings.routing.rerank) ?? null
+    : null;
+  return {
+    embeddingModel: toDesktopModelPayload(emb),
+    rerankModel: toDesktopModelPayload(rr),
+    proxy: settings.proxy,
+  };
+}
+
 function buildAssistantSystemPrompt(
   books: BookProject[],
   book: BookProject | undefined,
@@ -343,6 +378,14 @@ function buildAssistantSystemPrompt(
   const antiAiText = formatAntiAiRulesForPrompt(book.setup.antiAiRuleIds, lang);
   if (antiAiText) {
     lines.push(antiAiText);
+  }
+  const wikiIndexText = buildWikiIndexMarkdown(
+    book.wiki?.entries ?? [],
+    activeChapterNumber,
+    { onlyConfirmed: true, lang },
+  );
+  if (wikiIndexText) {
+    lines.push(wikiIndexText);
   }
   if (book.architecture.premise) {
     lines.push(`- 故事前提：${book.architecture.premise.slice(0, 600)}`);
@@ -737,12 +780,14 @@ function resolveModelForStage(
   stageKey?: keyof AppSettings['routing'],
   overrideId?: string,
 ): ModelConfig | undefined {
+  const enabledModels = settings.models.filter((m) => m.enabled !== false);
   const targetId =
     overrideId || (stageKey ? settings.routing[stageKey] : undefined) || settings.defaultModelId;
   return (
-    settings.models.find((m) => m.id === targetId) ??
-    settings.models.find((m) => m.isDefault) ??
-    settings.models[0]
+    enabledModels.find((m) => m.id === targetId) ??
+    enabledModels.find((m) => m.id === settings.defaultModelId) ??
+    enabledModels.find((m) => m.isDefault) ??
+    enabledModels[0]
   );
 }
 
@@ -764,7 +809,7 @@ async function ensureModelReadyInDesktop(
     openSettings();
     return null;
   }
-  if (model.isLocal) return model;
+  if (model.isLocal || model.protocol === 'local-cli') return model;
   const hasKey = await backendClient.hasSecret(`llm:${model.id}`).catch(() => false);
   if (!hasKey) {
     pushToast(
@@ -1040,6 +1085,12 @@ interface AppState {
   deleteFactEntry: (bookId: string, factId: string) => void;
   upsertKeyItem: (bookId: string, item: KeyItemEntry) => void;
   deleteKeyItem: (bookId: string, itemId: string) => void;
+  upsertWikiEntry: (bookId: string, entry: WikiEntry) => void;
+  confirmWikiEntry: (bookId: string, entryId: string, confirmed: boolean) => void;
+  confirmAllWikiEntries: (bookId: string) => void;
+  deleteWikiEntry: (bookId: string, entryId: string) => void;
+  resolveWikiConflict: (bookId: string, conflictId: string, resolved: boolean) => void;
+  compileKnowledgeWiki: (bookId: string, mode?: 'incremental' | 'full') => Promise<void>;
   upsertStorySecret: (bookId: string, secret: StorySecret) => void;
   deleteStorySecret: (bookId: string, secretId: string) => void;
   updateArchitecture: (bookId: string, patch: Partial<BookArchitecture>) => void;
@@ -1176,7 +1227,11 @@ interface AppState {
     simulateFail?: boolean,
   ) => Promise<void>;
   startBatchDraft: (bookId: string, startChapter: number, count: number) => Promise<void>;
-  startReviewGeneration: (bookId: string, chapterNumber: number) => Promise<void>;
+  startReviewGeneration: (
+    bookId: string,
+    chapterNumber: number,
+    overrideModelId?: string,
+  ) => Promise<void>;
   startReviseGeneration: (
     bookId: string,
     chapterNumber: number,
@@ -1192,7 +1247,7 @@ interface AppState {
     followingStopAnchor?: string,
   ) => Promise<string | null>;
   cancelRun: (runId: string) => void;
-  retryRun: (runId: string) => Promise<void>;
+  retryRun: (runId: string, overrideModelId?: string) => Promise<void>;
   continueRun: (runId: string) => Promise<void>;
   applyRecoveryCandidate: (runId: string) => void;
   discardRecoveryCandidate: (runId: string) => void;
@@ -1208,8 +1263,15 @@ interface AppState {
     content: string,
     materialRole?: MaterialRole,
     replaceDocId?: string,
+    silent?: boolean,
+  ) => string;
+  updateKnowledgeDoc: (
+    bookId: string,
+    docId: string,
+    content: string,
+    title?: string,
+    silent?: boolean,
   ) => void;
-  updateKnowledgeDoc: (bookId: string, docId: string, content: string, title?: string) => void;
   deleteKnowledgeDoc: (bookId: string, docId: string) => void;
 
   // Settings, Backup & WebDAV
@@ -2095,6 +2157,259 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
     persistState(get);
     get().pushToast('已移除器物记录', 'info');
+  },
+
+  upsertWikiEntry: (bookId, entry) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const prevWiki = b.wiki ?? { entries: [], conflicts: [] };
+        const exists = prevWiki.entries.some((e) => e.id === entry.id);
+        return {
+          ...b,
+          wiki: {
+            ...prevWiki,
+            entries: exists
+              ? prevWiki.entries.map((e) => (e.id === entry.id ? entry : e))
+              : [entry, ...prevWiki.entries],
+          },
+        };
+      }),
+    }));
+    persistState(get);
+  },
+
+  confirmWikiEntry: (bookId, entryId, confirmed) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const prevWiki = b.wiki ?? { entries: [], conflicts: [] };
+        return {
+          ...b,
+          wiki: {
+            ...prevWiki,
+            entries: prevWiki.entries.map((e) =>
+              e.id === entryId ? { ...e, confirmed, updatedAt: new Date().toISOString() } : e,
+            ),
+          },
+        };
+      }),
+    }));
+    persistState(get);
+  },
+
+  confirmAllWikiEntries: (bookId) => {
+    const now = new Date().toISOString();
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const prevWiki = b.wiki ?? { entries: [], conflicts: [] };
+        return {
+          ...b,
+          wiki: {
+            ...prevWiki,
+            entries: prevWiki.entries.map((e) =>
+              e.confirmed ? e : { ...e, confirmed: true, updatedAt: now },
+            ),
+          },
+        };
+      }),
+    }));
+    persistState(get);
+    get().pushToast('已确认全部待审设定百科词条，将自动参与起草与 AI 助手查阅', 'success');
+  },
+
+  deleteWikiEntry: (bookId, entryId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const prevWiki = b.wiki ?? { entries: [], conflicts: [] };
+        return {
+          ...b,
+          wiki: {
+            ...prevWiki,
+            entries: prevWiki.entries.filter((e) => e.id !== entryId),
+          },
+        };
+      }),
+    }));
+    persistState(get);
+  },
+
+  resolveWikiConflict: (bookId, conflictId, resolved) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const prevWiki = b.wiki ?? { entries: [], conflicts: [] };
+        return {
+          ...b,
+          wiki: {
+            ...prevWiki,
+            conflicts: prevWiki.conflicts.map((c) =>
+              c.id === conflictId ? { ...c, resolved } : c,
+            ),
+          },
+        };
+      }),
+    }));
+    persistState(get);
+  },
+
+  compileKnowledgeWiki: async (bookId, mode = 'incremental') => {
+    const book = get().books.find((b) => b.id === bookId);
+    if (!book) return;
+    const { authorDocs, pendingDocs } = computePendingWikiDocs(book);
+    if (authorDocs.length === 0) {
+      get().pushToast('创作资料书架暂无可整理的资料，请先导入或新建设定文档', 'warn');
+      return;
+    }
+    const targetDocs = mode === 'full' ? authorDocs : pendingDocs;
+    if (targetDocs.length === 0) {
+      get().pushToast('所有创作资料均已整理完毕，如需重新梳理可选择「全量重建」', 'info');
+      return;
+    }
+
+    const runId = uid('run');
+    const modelName = resolveModelName(get().settings, 'planning');
+    set((s) => ({
+      runs: [
+        {
+          id: runId,
+          bookId,
+          taskType: 'wiki-compile',
+          title:
+            mode === 'full'
+              ? `全量整理设定百科（${targetDocs.length} 篇资料）`
+              : `增量整理设定百科（${targetDocs.length} 篇新资料）`,
+          modelName,
+          status: 'running',
+          phase: 'connecting',
+          progress: 12,
+          streamOutput: '',
+          startedAt: new Date().toISOString(),
+          lastProgressAt: new Date().toISOString(),
+          diagnostics: [
+            {
+              label: 'LLM Wiki 设定编译',
+              detail: `${mode === 'full' ? '全量梳理' : '增量合并'} ${targetDocs.length} 篇创作资料（自动隔离拆书参考）`,
+              tokensEstimate: targetDocs.reduce((acc, d) => acc + Math.min(6000, d.content.length), 0),
+              lane: 'author-material',
+            },
+          ],
+          knowledgeUseSummary: `使用通用大模型整理 ${targetDocs.length} 篇创作资料为结构化百科词条与目录。`,
+        },
+        ...s.runs,
+      ],
+    }));
+
+    let rawOutput = '';
+    if (isTauriRuntime()) {
+      const model = await ensureModelReadyInDesktop(
+        resolveModelForStage(get().settings, 'planning'),
+        get().pushToast,
+        () => set({ settingsOpen: true, settingsTab: 'models' }),
+      );
+      if (!model) {
+        set((s) => ({
+          runs: s.runs.map((r) =>
+            r.id === runId
+              ? { ...r, status: 'cancelled', finishedAt: new Date().toISOString(), errorMessage: '未配置可用模型密钥' }
+              : r,
+          ),
+        }));
+        return;
+      }
+      const messages = buildWikiCompileMessages(book, targetDocs, mode);
+      const res = await invokeDesktopLlmStream({
+        localRunId: runId,
+        bookId,
+        title: '设定百科编译',
+        model,
+        proxy: get().settings.proxy,
+        messages,
+        onDelta: (_d, acc) => {
+          const upd = computeRunStreamUpdate(acc, 2400);
+          set((s) => ({
+            runs: s.runs.map((r) =>
+              r.id === runId
+                ? {
+                    ...r,
+                    phase: upd.phase,
+                    thinkingOutput: upd.thinkingOutput,
+                    progress: Math.min(92, Math.max(18, upd.progress)),
+                    lastProgressAt: new Date().toISOString(),
+                    streamOutput: upd.streamOutput,
+                  }
+                : r,
+            ),
+          }));
+        },
+      });
+      if (res.status !== 'completed') {
+        const errMsg = res.errorCode
+          ? res.errorDetail
+            ? `${translateErrorCode(get().settings.locale, res.errorCode)}：${res.errorDetail}`
+            : translateErrorCode(get().settings.locale, res.errorCode)
+          : res.errorDetail;
+        set((s) => ({
+          runs: s.runs.map((r) =>
+            r.id === runId
+              ? {
+                  ...r,
+                  status: res.status === 'cancelled' ? 'cancelled' : 'failed',
+                  finishedAt: new Date().toISOString(),
+                  errorMessage: errMsg,
+                }
+              : r,
+          ),
+        }));
+        if (errMsg) {
+          get().pushToast(`设定百科整理未完成：${errMsg}`, 'warn');
+        }
+        return;
+      }
+      rawOutput = res.text;
+    } else {
+      rawOutput = buildMockWikiCompileJson(targetDocs);
+    }
+
+    const latestBook = get().books.find((b) => b.id === bookId);
+    if (!latestBook) return;
+    const merged = parseAndMergeWikiCompile(rawOutput, latestBook.wiki, targetDocs, mode);
+    if (!merged.parseOk) {
+      set((s) => ({
+        runs: s.runs.map((r) =>
+          r.id === runId
+            ? {
+                ...r,
+                status: 'failed',
+                finishedAt: new Date().toISOString(),
+                errorMessage: '模型返回内容未能解析为结构化百科 JSON，请重试或更换推理能力更强的模型。',
+              }
+            : r,
+        ),
+      }));
+      get().pushToast('设定百科解析失败，原始资料未受任何影响', 'warn');
+      return;
+    }
+
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        wiki: merged.nextState,
+      })),
+      runs: s.runs.map((r) =>
+        r.id === runId
+          ? {
+              ...r,
+              status: 'completed',
+              progress: 100,
+              finishedAt: new Date().toISOString(),
+              streamOutput: `已整理完成：新增 ${merged.addedCount} 条词条、更新 ${merged.updatedCount} 条词条${merged.conflictCount > 0 ? `，发现 ${merged.conflictCount} 处跨资料矛盾` : ''}。`,
+            }
+          : r,
+      ),
+    }));
+    persistState(get);
+    get().pushToast(
+      `设定百科已整理：新增 ${merged.addedCount} 条、更新 ${merged.updatedCount} 条${merged.conflictCount > 0 ? `，发现 ${merged.conflictCount} 处设定冲突` : ''}（请核对确认）`,
+      merged.conflictCount > 0 ? 'warn' : 'success',
+    );
   },
 
   upsertStorySecret: (bookId, secret) => {
@@ -3022,6 +3337,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         : `第 ${chapterNumber} 章已定稿并完成全部后处理`,
       simulateFailStep ? 'warn' : 'success',
     );
+
+    // 若已配置向量模型，定稿保存后在后台静默增量补全本章知识库向量缓存
+    if (isTauriRuntime()) {
+      const retrievalCfg = resolveRetrievalModelsPayload(get().settings);
+      if (retrievalCfg.embeddingModel) {
+        const updatedBook = get().books.find((b) => b.id === bookId);
+        if (updatedBook) {
+          void flushBookSave(updatedBook)
+            .then(() =>
+              backendClient.syncKnowledgeEmbeddings(
+                bookId,
+                retrievalCfg.embeddingModel!,
+                retrievalCfg.proxy,
+              ),
+            )
+            .catch(() => {});
+        }
+      }
+    }
   },
 
   retryPostFinalizeStep: (bookId, chapterNumber, stepKey) => {
@@ -3660,6 +3994,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       let assembled: Awaited<ReturnType<typeof backendClient.assembleChapterContext>> = null;
+      const retrievalCfg = resolveRetrievalModelsPayload(get().settings);
       try {
         assembled = await backendClient.assembleChapterContext(
           bookId,
@@ -3670,6 +4005,9 @@ export const useAppStore = create<AppState>((set, get) => ({
             customGuidance: draftTpl.customGuidance,
             roleTone: draftTpl.roleTone || undefined,
             creativeStrategy: get().settings.creativeStrategy,
+            embeddingModel: retrievalCfg.embeddingModel,
+            rerankModel: retrievalCfg.rerankModel,
+            proxy: retrievalCfg.proxy,
           },
         );
       } catch (err) {
@@ -4065,6 +4403,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           get().settings.promptTemplates,
           book.promptTemplates,
         );
+        const retrievalCfg = resolveRetrievalModelsPayload(get().settings);
         const assembled = await backendClient
           .assembleChapterContext(
             bookId,
@@ -4075,6 +4414,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               customGuidance: draftTpl.customGuidance,
               roleTone: draftTpl.roleTone || undefined,
               creativeStrategy: get().settings.creativeStrategy,
+              embeddingModel: retrievalCfg.embeddingModel,
+              rerankModel: retrievalCfg.rerankModel,
+              proxy: retrievalCfg.proxy,
             },
           )
           .catch(() => null);
@@ -4213,7 +4555,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  startReviewGeneration: async (bookId, chapterNumber) => {
+  startReviewGeneration: async (bookId, chapterNumber, overrideModelId) => {
     const book = get().books.find((b) => b.id === bookId);
     const ch = book?.chapters.find((c) => c.chapterNumber === chapterNumber);
     if (!book || !ch || !ch.content.trim()) {
@@ -4227,6 +4569,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       .settings.skills.filter((sk) => sk.enabled && sk.stages.includes('review'))
       .map((sk) => sk.name);
     const diag = buildChapterDiagnostics(book, chapterNumber, activeSkills);
+    const targetReviewModel =
+      (overrideModelId
+        ? get().settings.models.find((m) => m.id === overrideModelId)
+        : undefined) ?? resolveModelForStage(get().settings, 'review');
 
     set((s) => ({
       runs: [
@@ -4236,7 +4582,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           chapterNumber,
           taskType: 'review',
           title: `审稿第 ${chapterNumber} 章（含必现与秘密守卫）`,
-          modelName: resolveModelName(get().settings, 'review'),
+          modelName: targetReviewModel?.name ?? resolveModelName(get().settings, 'review'),
           status: 'running',
           phase: 'connecting',
           progress: 12,
@@ -4245,6 +4591,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           lastProgressAt: new Date().toISOString(),
           diagnostics: diag.diagnostics,
           knowledgeUseSummary: '审稿仅查创作资料道，写前细纲不视为已发生事实。',
+          retryPayload: {
+            modelId: targetReviewModel?.id,
+          },
         },
         ...s.runs,
       ],
@@ -4253,7 +4602,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     if (isTauriRuntime()) {
       const model = await ensureModelReadyInDesktop(
-        resolveModelForStage(get().settings, 'review'),
+        targetReviewModel,
         get().pushToast,
         () => set({ settingsOpen: true, settingsTab: 'models' }),
       );
@@ -4275,7 +4624,57 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().settings.promptTemplates,
         book.promptTemplates,
       );
-      const revBookContext = buildModuleBookContext(book, 'review', chapterNumber);
+      let revBookContext = buildModuleBookContext(book, 'review', chapterNumber);
+      const retrievalCfg = resolveRetrievalModelsPayload(get().settings);
+      if (retrievalCfg.embeddingModel || retrievalCfg.rerankModel) {
+        try {
+          await flushBookSave(book).catch(() => {});
+          const revBp = book.blueprints.find((b) => b.chapterNumber === chapterNumber);
+          const revQuery = [
+            ch.title,
+            revBp?.goal ?? '',
+            revBp?.conflict ?? '',
+            ch.content.slice(0, 260),
+          ]
+            .filter(Boolean)
+            .join(' ');
+          // 审稿严格只查创作资料道（includeFinalizedLane = false），并硬排除拆书参考
+          const semRes = await backendClient.searchKnowledgeHybrid({
+            bookId: book.id,
+            query: revQuery,
+            currentChapter: chapterNumber,
+            includeFinalizedLane: false,
+            embeddingModel: retrievalCfg.embeddingModel,
+            rerankModel: retrievalCfg.rerankModel,
+            proxy: retrievalCfg.proxy,
+          });
+          if (semRes && semRes.authorMaterial.length > 0) {
+            const extraMaterials = semRes.authorMaterial
+              .slice(0, 8)
+              .map((h) => `- 【${h.docTitle}】${h.snippet}`)
+              .join('\n');
+            revBookContext = `${revBookContext}\n\n【混合语义检索命中的创作资料核验】\n${extraMaterials}`;
+            const modeLabel =
+              semRes.retrievalMode === 'hybrid+rerank'
+                ? '混合语义+重排'
+                : semRes.retrievalMode === 'hybrid'
+                  ? '混合语义检索'
+                  : '本地全文检索';
+            set((s) => ({
+              runs: s.runs.map((r) =>
+                r.id === runId
+                  ? {
+                      ...r,
+                      knowledgeUseSummary: `审稿仅查创作资料道（${modeLabel}，命中 ${semRes.authorMaterial.length} 段），写前细纲不视为已发生事实。`,
+                    }
+                  : r,
+              ),
+            }));
+          }
+        } catch {
+          // 语义召回失败时静默沿用基础审稿上下文
+        }
+      }
       const built = await backendClient.buildWorkflowPrompt({
         workflow: 'review',
         writingLanguage: revLang,
@@ -4991,7 +5390,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (ctrl) ctrl.abort();
   },
 
-  retryRun: async (runId) => {
+  retryRun: async (runId, overrideModelId) => {
     const run = get().runs.find((r) => r.id === runId);
     if (!run) return;
     if (run.status === 'running') {
@@ -5012,7 +5411,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().startDraftGeneration(
           run.bookId,
           chNum,
-          payload?.modelId || get().settings.routing.drafting || get().settings.defaultModelId,
+          overrideModelId ||
+            payload?.modelId ||
+            get().settings.routing.drafting ||
+            get().settings.defaultModelId,
           payload?.authorNote ?? '',
         );
         break;
@@ -5020,7 +5422,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().startBatchDraft(run.bookId, chNum, payload?.batchCount ?? 3);
         break;
       case 'review':
-        await get().startReviewGeneration(run.bookId, chNum);
+        await get().startReviewGeneration(
+          run.bookId,
+          chNum,
+          overrideModelId || payload?.modelId || undefined,
+        );
         break;
       case 'revise':
         await get().startReviseGeneration(run.bookId, chNum, payload?.customInstruction ?? '');
@@ -5166,14 +5572,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().pushToast(archivedOnly ? '已清空已归档记录' : '已清空最近历史记录', 'info');
   },
 
-  addKnowledgeDoc: (bookId, title, content, materialRole = 'author-material', replaceDocId) => {
+  addKnowledgeDoc: (
+    bookId,
+    title,
+    content,
+    materialRole = 'author-material',
+    replaceDocId,
+    silent = false,
+  ) => {
     const now = new Date().toISOString();
+    const newDocId = uid('kb');
     set((s) => ({
       books: mutateBook(s.books, bookId, (b) => {
         let baseList = replaceDocId
           ? b.knowledge.filter((d) => d.id !== replaceDocId)
           : b.knowledge;
-        let finalTitle = title.trim() || '未命名资料.md';
+        let finalTitle = title.trim() || '未命名资料';
         if (!replaceDocId && baseList.some((d) => d.title === finalTitle)) {
           let seq = 2;
           const dot = finalTitle.lastIndexOf('.');
@@ -5185,7 +5599,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           finalTitle = `${stem} (${seq})${ext}`;
         }
         const doc: KnowledgeDoc = {
-          id: uid('kb'),
+          id: newDocId,
           title: finalTitle,
           sourceType: materialRole === 'finalized-chapter' ? 'chapter-final' : 'reference',
           materialRole,
@@ -5197,13 +5611,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       }),
     }));
     persistState(get);
-    get().pushToast(
-      replaceDocId ? '已替换旧版本资料并更新分块' : `已导入《${title}》至${materialRole === 'author-material' ? '创作资料道' : '参考书架'}`,
-      'success',
-    );
+    if (!silent) {
+      get().pushToast(
+        replaceDocId
+          ? '已替换旧版本资料'
+          : `已添加《${title.trim() || '未命名资料'}》`,
+        'success',
+      );
+    }
+    return newDocId;
   },
 
-  updateKnowledgeDoc: (bookId, docId, content, title) => {
+  updateKnowledgeDoc: (bookId, docId, content, title, silent = false) => {
     set((s) => ({
       books: mutateBook(s.books, bookId, (b) => ({
         ...b,
@@ -5221,7 +5640,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       })),
     }));
     persistState(get);
-    get().pushToast('创作资料已更新并重建本地分块', 'success');
+    if (!silent) {
+      get().pushToast('资料已保存', 'success');
+    }
   },
 
   deleteKnowledgeDoc: (bookId, docId) => {
@@ -5405,15 +5826,29 @@ export const useAppStore = create<AppState>((set, get) => ({
   upsertModel: (model) => {
     set((s) => {
       const exists = s.settings.models.some((m) => m.id === model.id);
-      const shouldBeDefault = !exists && (!s.settings.defaultModelId || s.settings.models.length === 0);
-      const nextModel = shouldBeDefault ? { ...model, isDefault: true } : model;
-      const nextModels = exists
-        ? s.settings.models.map((m) => (m.id === model.id ? nextModel : m))
-        : [...s.settings.models, nextModel];
+      const isEnabled = model.enabled !== false;
+      let nextModels = exists
+        ? s.settings.models.map((m) => (m.id === model.id ? model : m))
+        : [...s.settings.models, model];
+      const enabledModels = nextModels.filter((m) => m.enabled !== false);
+      let nextDefaultId = s.settings.defaultModelId;
+
+      if (!isEnabled && nextDefaultId === model.id) {
+        // 禁用当前默认模型时，自动切到下一个已启用模型
+        nextDefaultId = enabledModels[0]?.id ?? '';
+      } else if (isEnabled && (!nextDefaultId || !enabledModels.some((m) => m.id === nextDefaultId))) {
+        nextDefaultId = model.id;
+      }
+
+      nextModels = nextModels.map((m) => ({
+        ...m,
+        isDefault: Boolean(nextDefaultId && m.id === nextDefaultId),
+      }));
+
       return {
         settings: {
           ...s.settings,
-          defaultModelId: shouldBeDefault ? model.id : s.settings.defaultModelId,
+          defaultModelId: nextDefaultId,
           models: nextModels,
         },
       };
@@ -6270,7 +6705,19 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       const desktopKnowledgeSearcher: KnowledgeLaneSearcher = async (bookArg, q, scopeCh) => {
         try {
-          const res = await backendClient.searchKnowledgeLanes(bookArg.id, q, scopeCh, true);
+          const retrievalCfg = resolveRetrievalModelsPayload(get().settings);
+          const res =
+            retrievalCfg.embeddingModel || retrievalCfg.rerankModel
+              ? await backendClient.searchKnowledgeHybrid({
+                  bookId: bookArg.id,
+                  query: q,
+                  currentChapter: scopeCh,
+                  includeFinalizedLane: true,
+                  embeddingModel: retrievalCfg.embeddingModel,
+                  rerankModel: retrievalCfg.rerankModel,
+                  proxy: retrievalCfg.proxy,
+                })
+              : await backendClient.searchKnowledgeLanes(bookArg.id, q, scopeCh, true);
           if (res) {
             return [
               ...res.authorMaterial.map((h) => ({

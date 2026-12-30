@@ -1,6 +1,6 @@
 [package]
 name = "ai-writer-tauri"
-version = "0.4.0"
+version = "0.4.1"
 description = "砚台 · Inkwell Studio — 本地优先 AI 长篇小说写作桌面应用"
 authors = ["yearhe9900"]
 license = "GPL-3.0"
@@ -31,7 +31,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 futures-util = "0.3"

@@ -119,13 +119,22 @@ export default function App() {
     if (!activeBook) return null;
     if (key === 'characters') {
       const pending = activeBook.characterProposals.filter((p) => p.status === 'pending').length;
-      return pending > 0 ? `+${pending}` : String(activeBook.characters.length);
+      if (pending > 0) return `+${pending}`;
+      return activeBook.characters.length > 0 ? String(activeBook.characters.length) : null;
     }
-    if (key === 'threads')
-      return String(activeBook.threads.filter((t) => t.status !== 'resolved').length);
-    if (key === 'blueprints') return String(activeBook.blueprints.length);
-    if (key === 'chapters') return String(activeBook.chapters.length);
-    if (key === 'knowledge') return String(activeBook.knowledge.length);
+    if (key === 'threads') {
+      const openCount = activeBook.threads.filter((t) => t.status !== 'resolved').length;
+      return openCount > 0 ? String(openCount) : null;
+    }
+    if (key === 'blueprints') {
+      return activeBook.blueprints.length > 0 ? String(activeBook.blueprints.length) : null;
+    }
+    if (key === 'chapters') {
+      return activeBook.chapters.length > 0 ? String(activeBook.chapters.length) : null;
+    }
+    if (key === 'knowledge') {
+      return activeBook.knowledge.length > 0 ? String(activeBook.knowledge.length) : null;
+    }
     if (key === 'architecture') {
       const pending = activeBook.architecture.suggestions.filter((s) => s.status === 'pending').length;
       return pending > 0 ? `+${pending}` : null;

@@ -1,8 +1,11 @@
 import { AssistantChoiceOption, AssistantChoicePrompt } from '../types/novel';
 import { uid } from './format';
 
-const CHOICE_BLOCK_CLOSED_RE = /```inkwell-choices\s*\n([\s\S]*?)```/gi;
-const CHOICE_BLOCK_OPEN_RE = /```inkwell-choices[\s\S]*$/i;
+const CHOICE_BLOCK_CLOSED_RE = /```inkwell-choices\s*([\s\S]*?)```/gi;
+const CHOICE_XML_CLOSED_RE =
+  /(?:<tool_call>\s*)?<inkwell-choices(?:\s[^>]*)?>([\s\S]*?)<\/inkwell-choices>(?:\s*<\/tool_call>)?/gi;
+const CHOICE_BLOCK_OPEN_RE =
+  /(?:```inkwell-choices[\s\S]*$|(?:<tool_call>\s*)?<inkwell-choices[\s\S]*$)/i;
 
 export interface ParsedAssistantChoices {
   displayText: string;
@@ -89,6 +92,13 @@ export function splitAssistantChoiceBlock(
   let choicePrompt: AssistantChoicePrompt | null = null;
   const closedRe = new RegExp(CHOICE_BLOCK_CLOSED_RE.source, 'gi');
   let cleaned = rawText.replace(closedRe, (_, jsonBody: string) => {
+    const parsed = parseChoicePayload(jsonBody);
+    if (parsed) choicePrompt = parsed;
+    return '';
+  });
+
+  const xmlClosedRe = new RegExp(CHOICE_XML_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(xmlClosedRe, (_, jsonBody: string) => {
     const parsed = parseChoicePayload(jsonBody);
     if (parsed) choicePrompt = parsed;
     return '';

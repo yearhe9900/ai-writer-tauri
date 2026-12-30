@@ -25,7 +25,11 @@ import { useAppStore } from '../store/useAppStore';
 import { BookProject, BookVolume, FactLedgerEntry, KeyItemEntry } from '../types/novel';
 import { CustomSelect } from '../components/CustomSelect';
 import { FieldDiff } from '../components/FieldDiff';
-import { groupItemsByVolume, runBookHealthAudit } from '../utils/bookInsights';
+import {
+  buildBatchHealthTodoPrompt,
+  groupItemsByVolume,
+  runBookHealthAudit,
+} from '../utils/bookInsights';
 import { countChineseAndWords, uid } from '../utils/format';
 
 interface Props {
@@ -50,12 +54,16 @@ export function PlotTreeView({ book }: Props) {
     resolveSuggestion,
     resolveCharacterProposal,
     resolveBlueprintSuggestion,
+    clearAssistantFieldTarget,
+    setAssistantOpen,
+    sendAssistantMessage,
     openConfirm,
     pushToast,
   } = useAppStore();
 
   const [tab, setTab] = useState<PanopticTab>('swimlane');
   const [asOfChapter, setAsOfChapter] = useState<number>(Math.max(1, activeChapterNumber || 1));
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
 
   // 分卷新增/编辑表单
   const [volFormOpen, setVolFormOpen] = useState(false);
@@ -198,7 +206,7 @@ export function PlotTreeView({ book }: Props) {
               onClick={() => setTab('epistemic')}
             >
               <Lock size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
-              信息差矩阵 ({book.storySecrets.length})
+              信息差矩阵{book.storySecrets.length > 0 ? ` (${book.storySecrets.length})` : ''}
             </button>
             <button
               type="button"
@@ -208,7 +216,10 @@ export function PlotTreeView({ book }: Props) {
               onClick={() => setTab('ledgers')}
             >
               <ScrollText size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
-              事实与器物 ({(book.factLedger?.length ?? 0) + (book.keyItems?.length ?? 0)})
+              事实与器物
+              {(book.factLedger?.length ?? 0) + (book.keyItems?.length ?? 0) > 0
+                ? ` (${(book.factLedger?.length ?? 0) + (book.keyItems?.length ?? 0)})`
+                : ''}
             </button>
             <button
               type="button"
@@ -218,7 +229,10 @@ export function PlotTreeView({ book }: Props) {
               onClick={() => setTab('health')}
             >
               <ShieldAlert size={12} style={{ marginRight: 4, verticalAlign: -2 }} />
-              全书体检与待办 ({healthFindings.length + totalPendingInbox})
+              全书体检与待办
+              {healthFindings.length + totalPendingInbox > 0
+                ? ` (${healthFindings.length + totalPendingInbox})`
+                : ''}
             </button>
           </div>
         </div>
@@ -232,7 +246,7 @@ export function PlotTreeView({ book }: Props) {
                 <div className="row" style={{ gap: 7 }}>
                   <Layers size={15} style={{ color: 'var(--accent)' }} />
                   <strong style={{ fontSize: 13.5 }}>
-                    分卷规划（{book.volumes?.length ?? 0} 卷）
+                    分卷规划{(book.volumes?.length ?? 0) > 0 ? `（${book.volumes?.length} 卷）` : ''}
                   </strong>
                   <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                     设置分卷后，正文写作左侧章节目录将自动按卷折叠分组
@@ -430,7 +444,7 @@ export function PlotTreeView({ book }: Props) {
                           }
                         }}
                       >
-                        <span>Ch.{chNum}</span>
+                        <span>第{chNum}章</span>
                         <span className="swimlane-col-dot" />
                       </button>
                     );
@@ -1140,7 +1154,7 @@ export function PlotTreeView({ book }: Props) {
                 <div className="row" style={{ gap: 7 }}>
                   <Inbox size={15} style={{ color: 'var(--accent)' }} />
                   <strong style={{ fontSize: 13.5 }}>
-                    待拍板 AI 建议收件箱（{totalPendingInbox}）
+                    待拍板 AI 建议收件箱{totalPendingInbox > 0 ? `（${totalPendingInbox}）` : ''}
                   </strong>
                 </div>
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
@@ -1254,73 +1268,172 @@ export function PlotTreeView({ book }: Props) {
             </div>
 
             {/* 全书静态一致性体检 */}
-            <div className="card stack" style={{ padding: 16, gap: 12 }}>
-              <div className="row-between">
-                <div className="row" style={{ gap: 7 }}>
-                  <Sparkles size={15} style={{ color: 'var(--accent)' }} />
-                  <strong style={{ fontSize: 13.5 }}>
-                    全书一致性静态体检（{healthFindings.length} 项发现）
-                  </strong>
-                </div>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                  零 Token 消耗 · 实时核查角色死亡、伏笔逾期、秘密揭晓与蓝图缺口
-                </span>
-              </div>
+            {(() => {
+              const validIdSet = new Set(healthFindings.map((f) => f.id));
+              const activeSelectedIds = selectedFindingIds.filter((id) => validIdSet.has(id));
+              const selectedFindings = healthFindings.filter((f) =>
+                activeSelectedIds.includes(f.id),
+              );
+              const allSelected =
+                healthFindings.length > 0 && activeSelectedIds.length === healthFindings.length;
 
-              {healthFindings.length === 0 ? (
-                <div className="row" style={{ fontSize: 12.5, color: 'var(--sage)', padding: '6px 0' }}>
-                  <CheckCircle2 size={14} />
-                  <span>未发现明显结构或一致性冲突，全书状态健康！</span>
-                </div>
-              ) : (
-                <div className="stack" style={{ gap: 8 }}>
-                  {healthFindings.map((f) => (
-                    <div key={f.id} className="health-card">
-                      <div className="row-between" style={{ gap: 8 }}>
-                        <div className="row" style={{ gap: 7, minWidth: 0 }}>
-                          {f.severity === 'high' ? (
-                            <AlertTriangle size={14} style={{ color: 'var(--vermilion)', flexShrink: 0 }} />
-                          ) : f.severity === 'medium' ? (
-                            <AlertTriangle size={14} style={{ color: 'var(--ochre)', flexShrink: 0 }} />
-                          ) : (
-                            <BookOpen size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                          )}
-                          <span
-                            className={`badge ${
-                              f.severity === 'high'
-                                ? 'badge-vermilion'
-                                : f.severity === 'medium'
-                                  ? 'badge-ochre'
-                                  : 'badge-neutral'
-                            }`}
-                          >
-                            {f.severity === 'high' ? '高优先' : f.severity === 'medium' ? '提醒' : '建议'}
-                          </span>
-                          <strong style={{ fontSize: 13 }}>{f.title}</strong>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          style={{ flexShrink: 0 }}
-                          onClick={() => {
-                            if (f.chapterNumber && f.targetStage === 'chapters') {
-                              setActiveChapterNumber(f.chapterNumber);
-                            }
-                            setStage(f.targetStage);
+              const toggleSelectAll = () => {
+                if (allSelected) {
+                  setSelectedFindingIds([]);
+                } else {
+                  setSelectedFindingIds(healthFindings.map((f) => f.id));
+                }
+              };
+
+              const toggleOneFinding = (id: string) => {
+                setSelectedFindingIds((prev) => {
+                  const cleaned = prev.filter((x) => validIdSet.has(x));
+                  return cleaned.includes(id)
+                    ? cleaned.filter((x) => x !== id)
+                    : [...cleaned, id];
+                });
+              };
+
+              const handleDispatchToAi = () => {
+                if (selectedFindings.length === 0) return;
+                const prompt = buildBatchHealthTodoPrompt(book, selectedFindings);
+                clearAssistantFieldTarget();
+                setAssistantOpen(true);
+                void sendAssistantMessage(prompt);
+                pushToast(
+                  `已将 ${selectedFindings.length} 项待办合并提交给 AI 助手办理`,
+                  'info',
+                );
+              };
+
+              return (
+                <div className="card stack" style={{ padding: 16, gap: 12 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                    <div className="row" style={{ gap: 7 }}>
+                      <Sparkles size={15} style={{ color: 'var(--accent)' }} />
+                      <strong style={{ fontSize: 13.5 }}>
+                        全书一致性静态体检（{healthFindings.length} 项发现）
+                      </strong>
+                    </div>
+
+                    {healthFindings.length > 0 ? (
+                      <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                        <label
+                          className="row"
+                          style={{
+                            gap: 6,
+                            fontSize: 12,
+                            color: 'var(--text-secondary)',
+                            cursor: 'pointer',
+                            userSelect: 'none',
                           }}
                         >
-                          前往处理
-                          <ArrowUpRight size={12} />
+                          <input
+                            type="checkbox"
+                            checked={allSelected}
+                            onChange={toggleSelectAll}
+                          />
+                          <span>
+                            {allSelected ? '取消全选' : '全选'}
+                            {activeSelectedIds.length > 0
+                              ? `（已选 ${activeSelectedIds.length}/${healthFindings.length}）`
+                              : ''}
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={selectedFindings.length === 0}
+                          onClick={handleDispatchToAi}
+                        >
+                          <Sparkles size={13} />
+                          交给 AI 办理{selectedFindings.length > 0 ? ` (${selectedFindings.length})` : ''}
                         </button>
                       </div>
-                      <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-                        {f.detail}
-                      </div>
+                    ) : (
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        实时核查角色死亡、伏笔逾期、秘密揭晓与蓝图缺口
+                      </span>
+                    )}
+                  </div>
+
+                  {healthFindings.length === 0 ? (
+                    <div className="row" style={{ fontSize: 12.5, color: 'var(--sage)', padding: '6px 0' }}>
+                      <CheckCircle2 size={14} />
+                      <span>未发现明显结构或一致性冲突，全书状态健康！</span>
                     </div>
-                  ))}
+                  ) : (
+                    <div className="stack" style={{ gap: 8 }}>
+                      {healthFindings.map((f) => {
+                        const checked = activeSelectedIds.includes(f.id);
+                        return (
+                          <div
+                            key={f.id}
+                            className={`health-card ${checked ? 'is-selected' : ''}`}
+                          >
+                            <div className="row-between" style={{ gap: 8 }}>
+                              <label
+                                className="row"
+                                style={{ gap: 8, minWidth: 0, cursor: 'pointer', flex: 1 }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleOneFinding(f.id)}
+                                />
+                                {f.severity === 'high' ? (
+                                  <AlertTriangle size={14} style={{ color: 'var(--vermilion)', flexShrink: 0 }} />
+                                ) : f.severity === 'medium' ? (
+                                  <AlertTriangle size={14} style={{ color: 'var(--ochre)', flexShrink: 0 }} />
+                                ) : (
+                                  <BookOpen size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                                )}
+                                <span
+                                  className={`badge ${
+                                    f.severity === 'high'
+                                      ? 'badge-vermilion'
+                                      : f.severity === 'medium'
+                                        ? 'badge-ochre'
+                                        : 'badge-neutral'
+                                  }`}
+                                >
+                                  {f.severity === 'high' ? '高优先' : f.severity === 'medium' ? '提醒' : '建议'}
+                                </span>
+                                <strong style={{ fontSize: 13 }}>{f.title}</strong>
+                              </label>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ flexShrink: 0 }}
+                                onClick={() => {
+                                  if (f.chapterNumber && f.targetStage === 'chapters') {
+                                    setActiveChapterNumber(f.chapterNumber);
+                                  }
+                                  setStage(f.targetStage);
+                                }}
+                              >
+                                前往处理
+                                <ArrowUpRight size={12} />
+                              </button>
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: 'var(--text-secondary)',
+                                lineHeight: 1.55,
+                                paddingLeft: 22,
+                              }}
+                            >
+                              {f.detail}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
         )}
       </div>

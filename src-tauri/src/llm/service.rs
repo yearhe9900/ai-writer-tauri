@@ -3,6 +3,7 @@ use crate::llm::adapters::{
     build_request_body, completion_url, extract_context_window_from_error, extract_sse_parts,
     is_context_length_error, models_list_url, parse_models_response,
 };
+use crate::llm::cli;
 use crate::llm::network::{build_http_client, is_local_or_lan_url};
 use crate::llm::types::{LlmHealthResult, LlmMessage, LlmProtocol, ModelConfig, ProxyConfig};
 use crate::llm::usage::LlmUsageStats;
@@ -54,6 +55,9 @@ fn apply_auth_headers(
 }
 
 pub async fn fetch_model_list(model: &ModelConfig, proxy: &ProxyConfig) -> AppResult<Vec<String>> {
+    if model.protocol == LlmProtocol::LocalCli {
+        return cli::fetch_cli_models(model).await;
+    }
     let url = models_list_url(model);
     let timeout = if model.is_local || is_local_or_lan_url(&url) {
         120
@@ -131,6 +135,9 @@ pub async fn probe_context_window(
     model: &ModelConfig,
     proxy: &ProxyConfig,
 ) -> Option<ProbedContextWindow> {
+    if model.protocol == LlmProtocol::LocalCli {
+        return None;
+    }
     let origin = origin_of_url(&model.base_url)?;
     let client = build_http_client(&origin, proxy, 5).ok()?;
 
@@ -248,6 +255,9 @@ pub async fn probe_context_window(
 }
 
 pub async fn test_connection(model: &ModelConfig, proxy: &ProxyConfig) -> AppResult<LlmHealthResult> {
+    if model.protocol == LlmProtocol::LocalCli {
+        return cli::test_cli_connection(model).await;
+    }
     let started = Instant::now();
     let api_key = load_api_key(model);
     let url = completion_url(model, api_key.as_deref());
@@ -318,6 +328,9 @@ pub async fn stream_completion<F>(
 where
     F: FnMut(&str, &str),
 {
+    if model.protocol == LlmProtocol::LocalCli {
+        return cli::stream_cli_completion(model, messages, cancel, on_delta).await;
+    }
     let started = Instant::now();
     let api_key = load_api_key(model);
     let url = completion_url(model, api_key.as_deref());

@@ -158,8 +158,19 @@ export function CharactersView({ book }: Props) {
                 <span className="badge badge-neutral">{ch.role}</span>
               </div>
               <div className="list-row-meta">
-                <span>{ch.timeline.length} 处变化</span>
-                <span>{ch.aliases.length ? `别名 ${ch.aliases.length}` : `${ch.relations.length} 关系`}</span>
+                <span
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    minWidth: 0,
+                  }}
+                >
+                  {ch.summary.trim() || ch.aliases.join(' · ') || '暂无简介'}
+                </span>
+                {ch.timeline.length > 0 && (
+                  <span style={{ flexShrink: 0 }}>{ch.timeline.length} 节点</span>
+                )}
               </div>
             </button>
           ))}

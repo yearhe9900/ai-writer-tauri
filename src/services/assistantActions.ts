@@ -32,8 +32,12 @@ export interface ActionFieldDiffPreview {
   newText: string;
 }
 
-const ACTION_BLOCK_CLOSED_RE = /```inkwell-action\s*\n([\s\S]*?)```/gi;
-const ACTION_BLOCK_OPEN_RE = /```inkwell-action[\s\S]*$/i;
+const ACTION_BLOCK_CLOSED_RE = /```inkwell-action\s*([\s\S]*?)```/gi;
+const ACTION_XML_CLOSED_RE =
+  /(?:<tool_call>\s*)?<inkwell-action(?:\s[^>]*)?>([\s\S]*?)<\/inkwell-action>(?:\s*<\/tool_call>)?/gi;
+const ACTION_TOOL_CALL_CLOSED_RE = /<tool_call>\s*([\s\S]*?)<\/tool_call>/gi;
+const ACTION_BLOCK_OPEN_RE =
+  /(?:```inkwell-action[\s\S]*$|(?:<tool_call>\s*)?<inkwell-action[\s\S]*$)/i;
 
 export interface ParsedAssistantReply {
   displayText: string;
@@ -189,6 +193,28 @@ export function splitAssistantActionBlock(rawText: string): ParsedAssistantReply
     actions.push(...normalizeActionList(jsonBody));
     return '';
   });
+
+  // 兼容模型输出 XML 风格 <tool_call><inkwell-action>...</inkwell-action>
+  const xmlClosedRe = new RegExp(ACTION_XML_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(xmlClosedRe, (_, jsonBody: string) => {
+    actions.push(...normalizeActionList(jsonBody));
+    return '';
+  });
+
+  // 兼容模型直接将动作 JSON 写在 <tool_call>{...}</tool_call> 内
+  const toolCallRe = new RegExp(ACTION_TOOL_CALL_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(toolCallRe, (fullMatch: string, jsonBody: string) => {
+    const parsed = normalizeActionList(jsonBody);
+    if (parsed.length > 0) {
+      actions.push(...parsed);
+      return '';
+    }
+    return fullMatch;
+  });
+
+  if (actions.length > 0) {
+    cleaned = cleaned.replace(/<\/?tool_call>/gi, '');
+  }
 
   let pendingActionBlock = false;
   if (ACTION_BLOCK_OPEN_RE.test(cleaned)) {

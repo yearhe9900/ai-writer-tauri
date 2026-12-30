@@ -6,8 +6,94 @@ use crate::retrieval::search::{
     FINALIZED_CHAPTER_LIMIT,
 };
 use crate::security::keyring_store;
+use crate::storage::repository::{sha256_hex, LibraryStore};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const EMBED_BATCH_SIZE: usize = 32;
+const MAX_CANDIDATE_CHUNKS_CACHED: usize = 400;
+const MAX_LIVE_NEW_EMBEDS: usize = 96;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddingIndexStatus {
+    pub total_chunks: usize,
+    pub indexed_chunks: usize,
+    pub newly_embedded: usize,
+    pub model_name: String,
+    pub ready: bool,
+}
+
+/// 生成稳定的向量模型空间标识（切换模型或端点时自动隔离向量缓存，防止不同维度混算）。
+pub fn embedding_model_key(model: &ModelConfig) -> String {
+    let base = normalize_base_url(model.protocol, &model.base_url);
+    let proto = match model.protocol {
+        LlmProtocol::OpenAiCompatible => "openai-compatible",
+        LlmProtocol::OpenAiResponses => "openai-responses",
+        LlmProtocol::Anthropic => "anthropic",
+        LlmProtocol::Gemini => "gemini",
+        LlmProtocol::Ollama => "ollama",
+        LlmProtocol::LocalCli => "local-cli",
+    };
+    format!("{proto}|{base}|{}", model.model_name.trim())
+}
+
+struct CandidateChunk<'a> {
+    doc: &'a KnowledgeDocInput,
+    snippet: String,
+    hash: String,
+}
+
+fn collect_eligible_chunks<'a>(
+    docs: &'a [KnowledgeDocInput],
+    current_chapter: Option<i64>,
+    include_finalized_lane: bool,
+    max_chunks: usize,
+) -> Vec<CandidateChunk<'a>> {
+    let mut out = Vec::new();
+    for doc in docs {
+        // 拆书参考书硬排除
+        if doc.material_role == "reference" {
+            continue;
+        }
+        if doc.material_role == "finalized-chapter" {
+            if !include_finalized_lane {
+                continue;
+            }
+            if let Some(ch_cap) = current_chapter {
+                if doc.source_chapter.unwrap_or(i64::MAX) >= ch_cap {
+                    continue;
+                }
+            }
+        }
+        if doc.chunks.is_empty() {
+            let trimmed = doc.content.trim();
+            if !trimmed.is_empty() {
+                let snippet: String = trimmed.chars().take(640).collect();
+                let hash = sha256_hex(&snippet);
+                out.push(CandidateChunk { doc, snippet, hash });
+            }
+        } else {
+            for ch in &doc.chunks {
+                let trimmed = ch.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let snippet = trimmed.to_string();
+                let hash = sha256_hex(&snippet);
+                out.push(CandidateChunk { doc, snippet, hash });
+                if out.len() >= max_chunks {
+                    return out;
+                }
+            }
+        }
+        if out.len() >= max_chunks {
+            break;
+        }
+    }
+    out
+}
 
 /// 余弦相似度计算（纯 Rust 零依赖）。
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -215,9 +301,97 @@ async fn rerank_hits_http(
     }
 }
 
-/// 分道混合检索（词法 + 可选向量余弦 RRF + 可选 Rerank），
+/// 查询本书当前可索引切片的本地向量缓存覆盖率（纯本地 SQLite 查询，零网络请求）。
+pub fn get_book_embedding_status(
+    library: &LibraryStore,
+    book_id: &str,
+    docs: &[KnowledgeDocInput],
+    embedding_model: &ModelConfig,
+) -> EmbeddingIndexStatus {
+    let chunks = collect_eligible_chunks(docs, None, true, 2000);
+    let mut unique_hashes: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for c in &chunks {
+        if seen.insert(c.hash.clone()) {
+            unique_hashes.push(c.hash.clone());
+        }
+    }
+    let total_chunks = unique_hashes.len();
+    let model_key = embedding_model_key(embedding_model);
+    let indexed_chunks = library
+        .count_embeddings_for_hashes(book_id, &model_key, &unique_hashes)
+        .unwrap_or(0);
+    EmbeddingIndexStatus {
+        total_chunks,
+        indexed_chunks,
+        newly_embedded: 0,
+        model_name: embedding_model.model_name.clone(),
+        ready: total_chunks > 0 && indexed_chunks >= total_chunks,
+    }
+}
+
+/// 批量增量补全本书缺失的知识库向量索引（每批 32 段，硬排除拆书参考书，写入 SQLite 持久缓存）。
+pub async fn sync_book_embeddings(
+    library: &LibraryStore,
+    book_id: &str,
+    docs: &[KnowledgeDocInput],
+    embedding_model: &ModelConfig,
+    proxy: &ProxyConfig,
+) -> EmbeddingIndexStatus {
+    let chunks = collect_eligible_chunks(docs, None, true, 2000);
+    let mut unique: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for c in &chunks {
+        if seen.insert(c.hash.clone()) {
+            unique.push((c.hash.clone(), c.snippet.clone()));
+        }
+    }
+    let total_chunks = unique.len();
+    let model_key = embedding_model_key(embedding_model);
+    let hashes: Vec<String> = unique.iter().map(|(h, _)| h.clone()).collect();
+    let existing = library
+        .load_embeddings_batch(book_id, &model_key, &hashes)
+        .unwrap_or_default();
+
+    let missing: Vec<(String, String)> = unique
+        .into_iter()
+        .filter(|(h, _)| !existing.contains_key(h))
+        .collect();
+
+    let mut newly_embedded = 0usize;
+    for batch in missing.chunks(EMBED_BATCH_SIZE) {
+        let texts: Vec<String> = batch.iter().map(|(_, s)| s.clone()).collect();
+        let Some(vecs) = fetch_embeddings_http(embedding_model, proxy, &texts).await else {
+            break;
+        };
+        if vecs.len() != batch.len() {
+            break;
+        }
+        let pairs: Vec<(String, Vec<f32>)> = batch
+            .iter()
+            .zip(vecs.into_iter())
+            .map(|((h, _), v)| (h.clone(), v))
+            .collect();
+        if let Ok(written) = library.upsert_embeddings_batch(book_id, &model_key, &pairs) {
+            newly_embedded += written;
+        }
+    }
+
+    let indexed_chunks = existing.len() + newly_embedded;
+    EmbeddingIndexStatus {
+        total_chunks,
+        indexed_chunks: indexed_chunks.min(total_chunks),
+        newly_embedded,
+        model_name: embedding_model.model_name.clone(),
+        ready: total_chunks > 0 && indexed_chunks >= total_chunks,
+    }
+}
+
+/// 分道混合检索（词法 + 持久化 SQLite 向量缓存余弦 RRF + 可选 Rerank），
 /// 严格守住拆书参考硬排除、防剧透未来章过滤与双道独立配额，任何模型异常自动平滑回退本地检索。
-pub async fn hybrid_search_knowledge_lanes(
+pub async fn hybrid_search_knowledge_lanes_cached(
+    library: Option<&LibraryStore>,
+    book_id: Option<&str>,
     docs: &[KnowledgeDocInput],
     query: &str,
     current_chapter: i64,
@@ -233,93 +407,178 @@ pub async fn hybrid_search_knowledge_lanes(
 
     let mut author_hits = lexical.author_material;
     let mut final_hits = lexical.finalized_chapter;
+    let mut semantic_applied = false;
+    let mut cached_chunks = 0usize;
+    let mut newly_embedded_chunks = 0usize;
+    let mut total_candidate_chunks = 0usize;
 
-    // 可选向量语义召回（硬排除 reference 与 >= current_chapter 定稿）
+    // 可选向量语义召回（硬排除 reference 与 >= current_chapter 定稿，优先复用 SQLite 持久缓存）
     if let Some(emb_model) = embedding_model {
-        let mut candidates: Vec<(&KnowledgeDocInput, String)> = Vec::new();
-        for doc in docs {
-            if doc.material_role == "reference" {
-                continue;
-            }
-            if doc.material_role == "finalized-chapter" {
-                if !include_finalized_lane {
-                    continue;
-                }
-                if doc.source_chapter.unwrap_or(i64::MAX) >= current_chapter {
-                    continue;
-                }
-            }
-            if doc.chunks.is_empty() {
-                if !doc.content.trim().is_empty() {
-                    candidates.push((doc, doc.content.trim().chars().take(480).collect()));
-                }
-            } else {
-                for ch in doc.chunks.iter().take(12) {
-                    if !ch.trim().is_empty() {
-                        candidates.push((doc, ch.trim().to_string()));
-                    }
-                }
-            }
-            if candidates.len() >= 48 {
-                break;
-            }
-        }
+        let candidates = collect_eligible_chunks(
+            docs,
+            Some(current_chapter),
+            include_finalized_lane,
+            MAX_CANDIDATE_CHUNKS_CACHED,
+        );
+        total_candidate_chunks = candidates.len();
 
         if !candidates.is_empty() {
-            let mut inputs = Vec::with_capacity(candidates.len() + 1);
-            inputs.push(query.trim().to_string());
-            for (_, snippet) in &candidates {
-                inputs.push(snippet.clone());
+            let model_key = embedding_model_key(emb_model);
+            let mut unique_hashes: Vec<String> = Vec::new();
+            let mut seen_hashes = HashSet::new();
+            for c in &candidates {
+                if seen_hashes.insert(c.hash.clone()) {
+                    unique_hashes.push(c.hash.clone());
+                }
             }
 
-            if let Some(vectors) = fetch_embeddings_http(emb_model, proxy, &inputs).await {
-                if vectors.len() == inputs.len() {
-                    let q_vec = &vectors[0];
-                    let mut sem_author = Vec::new();
-                    let mut sem_final = Vec::new();
+            let mut vector_map: HashMap<String, Vec<f32>> = match (library, book_id) {
+                (Some(lib), Some(bid)) => lib
+                    .load_embeddings_batch(bid, &model_key, &unique_hashes)
+                    .unwrap_or_default(),
+                _ => HashMap::new(),
+            };
+            cached_chunks = candidates
+                .iter()
+                .filter(|c| vector_map.contains_key(&c.hash))
+                .count();
 
-                    for (idx, (doc, snippet)) in candidates.into_iter().enumerate() {
-                        let sim = cosine_similarity(q_vec, &vectors[idx + 1]);
-                        if sim <= 0.15 {
-                            continue;
-                        }
-                        let hit = SearchHit {
-                            doc_id: doc.id.clone(),
-                            doc_title: doc.title.clone(),
-                            material_role: doc.material_role.clone(),
-                            source_chapter: doc.source_chapter,
-                            snippet,
-                            score: (sim * 1000.0).round() as u32,
-                        };
-                        if doc.material_role == "author-material" {
-                            sem_author.push(hit);
-                        } else {
-                            sem_final.push(hit);
-                        }
+            // 仅对未缓存的片段按批增量向量化并写回 SQLite（单次查询上限 96 段避免冷启动卡顿）
+            let mut missing: Vec<(String, String)> = Vec::new();
+            let mut queued = HashSet::new();
+            for c in &candidates {
+                if !vector_map.contains_key(&c.hash) && queued.insert(c.hash.clone()) {
+                    missing.push((c.hash.clone(), c.snippet.clone()));
+                    if missing.len() >= MAX_LIVE_NEW_EMBEDS {
+                        break;
                     }
+                }
+            }
 
-                    sem_author.sort_by(|a, b| b.score.cmp(&a.score));
-                    sem_final.sort_by(|a, b| b.score.cmp(&a.score));
-                    author_hits = rrf_merge_hits(author_hits, sem_author, AUTHOR_MATERIAL_LIMIT);
-                    final_hits = rrf_merge_hits(final_hits, sem_final, FINALIZED_CHAPTER_LIMIT);
+            if !missing.is_empty() {
+                let mut newly_persisted: Vec<(String, Vec<f32>)> = Vec::new();
+                for batch in missing.chunks(EMBED_BATCH_SIZE) {
+                    let texts: Vec<String> = batch.iter().map(|(_, s)| s.clone()).collect();
+                    let Some(vecs) = fetch_embeddings_http(emb_model, proxy, &texts).await else {
+                        break;
+                    };
+                    if vecs.len() != batch.len() {
+                        break;
+                    }
+                    for ((h, _), v) in batch.iter().zip(vecs.into_iter()) {
+                        newly_persisted.push((h.clone(), v.clone()));
+                        vector_map.insert(h.clone(), v);
+                    }
+                }
+                newly_embedded_chunks = newly_persisted.len();
+                if let (Some(lib), Some(bid)) = (library, book_id) {
+                    let _ = lib.upsert_embeddings_batch(bid, &model_key, &newly_persisted);
+                }
+            }
+
+            // 对当前查询词做单次向量化并计算余弦相似度
+            if !vector_map.is_empty() {
+                let q_inputs = vec![query.trim().chars().take(600).collect::<String>()];
+                if let Some(q_vecs) = fetch_embeddings_http(emb_model, proxy, &q_inputs).await {
+                    if let Some(q_vec) = q_vecs.first() {
+                        semantic_applied = true;
+                        let mut sem_author = Vec::new();
+                        let mut sem_final = Vec::new();
+
+                        for c in candidates {
+                            let Some(c_vec) = vector_map.get(&c.hash) else {
+                                continue;
+                            };
+                            let sim = cosine_similarity(q_vec, c_vec);
+                            if sim <= 0.18 {
+                                continue;
+                            }
+                            let hit = SearchHit {
+                                doc_id: c.doc.id.clone(),
+                                doc_title: c.doc.title.clone(),
+                                material_role: c.doc.material_role.clone(),
+                                source_chapter: c.doc.source_chapter,
+                                snippet: c.snippet,
+                                score: (sim * 1000.0).round() as u32,
+                            };
+                            if c.doc.material_role == "author-material" {
+                                sem_author.push(hit);
+                            } else {
+                                sem_final.push(hit);
+                            }
+                        }
+
+                        sem_author.sort_by(|a, b| b.score.cmp(&a.score));
+                        sem_final.sort_by(|a, b| b.score.cmp(&a.score));
+                        author_hits = rrf_merge_hits(author_hits, sem_author, AUTHOR_MATERIAL_LIMIT);
+                        final_hits = rrf_merge_hits(final_hits, sem_final, FINALIZED_CHAPTER_LIMIT);
+                    }
                 }
             }
         }
     }
 
     // 可选精排 Rerank（分别对两道独立重排，绝不跨道挤占配额）
+    let mut rerank_applied = false;
     if let Some(rr_model) = rerank_model {
-        author_hits = rerank_hits_http(rr_model, proxy, query, author_hits, AUTHOR_MATERIAL_LIMIT).await;
+        let before_author = author_hits.len();
+        author_hits =
+            rerank_hits_http(rr_model, proxy, query, author_hits, AUTHOR_MATERIAL_LIMIT).await;
+        if before_author > 1 {
+            rerank_applied = true;
+        }
         if include_finalized_lane {
+            let before_final = final_hits.len();
             final_hits =
                 rerank_hits_http(rr_model, proxy, query, final_hits, FINALIZED_CHAPTER_LIMIT).await;
+            if before_final > 1 {
+                rerank_applied = true;
+            }
         }
     }
+
+    let retrieval_mode = match (semantic_applied, rerank_applied) {
+        (true, true) => "hybrid+rerank",
+        (true, false) => "hybrid",
+        (false, true) => "lexical+rerank",
+        (false, false) => "lexical",
+    }
+    .to_string();
 
     LaneSearchResult {
         author_material: author_hits,
         finalized_chapter: final_hits,
+        retrieval_mode,
+        cached_chunks,
+        newly_embedded_chunks,
+        total_candidate_chunks,
+        rerank_applied,
     }
+}
+
+/// 兼容旧调用方的无缓存入口。
+#[allow(dead_code)]
+pub async fn hybrid_search_knowledge_lanes(
+    docs: &[KnowledgeDocInput],
+    query: &str,
+    current_chapter: i64,
+    include_finalized_lane: bool,
+    embedding_model: Option<&ModelConfig>,
+    rerank_model: Option<&ModelConfig>,
+    proxy: &ProxyConfig,
+) -> LaneSearchResult {
+    hybrid_search_knowledge_lanes_cached(
+        None,
+        None,
+        docs,
+        query,
+        current_chapter,
+        include_finalized_lane,
+        embedding_model,
+        rerank_model,
+        proxy,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -351,5 +610,80 @@ mod tests {
         assert_eq!(merged.len(), 2);
         // h1 appears in BOTH lexical and semantic lanes so RRF boosts it to #1
         assert_eq!(merged[0].doc_id, "d1");
+    }
+
+    #[test]
+    fn embedding_status_excludes_reference_shelf_and_tracks_cached_chunks() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-emb-status-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = LibraryStore::new(dir.clone()).unwrap();
+        store
+            .save_book_full(&json!({
+                "id": "book-rag-1",
+                "title": "雾港",
+                "setup": {},
+                "architecture": {},
+                "chapters": [],
+                "blueprints": [],
+                "characters": [],
+                "threads": [],
+                "storySecrets": [],
+                "knowledge": [],
+                "referenceArchives": []
+            }))
+            .unwrap();
+
+        let docs = vec![
+            KnowledgeDocInput {
+                id: "k1".into(),
+                title: "港口志".into(),
+                material_role: "author-material".into(),
+                source_chapter: None,
+                content: String::new(),
+                chunks: vec!["雾钟建于1920年".into(), "潮汐表藏于暗格".into()],
+            },
+            KnowledgeDocInput {
+                id: "k2".into(),
+                title: "拆书参考".into(),
+                material_role: "reference".into(),
+                source_chapter: None,
+                content: String::new(),
+                chunks: vec!["不可入库的参考书片段".into()],
+            },
+        ];
+        let model = ModelConfig {
+            id: "emb1".into(),
+            name: "Local Embed".into(),
+            protocol: LlmProtocol::Ollama,
+            base_url: "http://127.0.0.1:11434".into(),
+            model_name: "bge-m3".into(),
+            context_window: 8192,
+            is_local: true,
+        };
+
+        let st0 = get_book_embedding_status(&store, "book-rag-1", &docs, &model);
+        assert_eq!(st0.total_chunks, 2);
+        assert_eq!(st0.indexed_chunks, 0);
+        assert!(!st0.ready);
+
+        let key = embedding_model_key(&model);
+        store
+            .upsert_embeddings_batch(
+                "book-rag-1",
+                &key,
+                &[
+                    (sha256_hex("雾钟建于1920年"), vec![0.1, 0.2]),
+                    (sha256_hex("潮汐表藏于暗格"), vec![0.3, 0.4]),
+                ],
+            )
+            .unwrap();
+        let st1 = get_book_embedding_status(&store, "book-rag-1", &docs, &model);
+        assert_eq!(st1.total_chunks, 2);
+        assert_eq!(st1.indexed_chunks, 2);
+        assert!(st1.ready);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

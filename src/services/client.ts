@@ -183,6 +183,21 @@ export const backendClient = {
     return invoke('llm_test_connection', { model, proxy });
   },
 
+  async discoverLocalClis(): Promise<
+    Array<{
+      id: string;
+      name: string;
+      preset: string;
+      binaryPath: string;
+      version: string;
+      defaultModel: string;
+      supportsModelList: boolean;
+    }>
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke('llm_discover_clis');
+  },
+
   async fetchLlmModels(
     model: {
       id: string;
@@ -314,6 +329,25 @@ export const backendClient = {
       customGuidance?: string;
       roleTone?: string;
       creativeStrategy?: string;
+      embeddingModel?: {
+        id: string;
+        name: string;
+        protocol: string;
+        baseUrl: string;
+        modelName: string;
+        contextWindow: number;
+        isLocal: boolean;
+      } | null;
+      rerankModel?: {
+        id: string;
+        name: string;
+        protocol: string;
+        baseUrl: string;
+        modelName: string;
+        contextWindow: number;
+        isLocal: boolean;
+      } | null;
+      proxy?: { enabled: boolean; type: 'http' | 'socks5'; host: string; port: number };
     },
   ): Promise<{
     writingLanguage: string;
@@ -330,6 +364,9 @@ export const backendClient = {
       customGuidance: options?.customGuidance,
       roleTone: options?.roleTone,
       creativeStrategy: options?.creativeStrategy,
+      embeddingModel: options?.embeddingModel ?? null,
+      rerankModel: options?.rerankModel ?? null,
+      proxy: options?.proxy ?? null,
     });
   },
 
@@ -500,6 +537,11 @@ export const backendClient = {
       snippet: string;
       score: number;
     }>;
+    retrievalMode?: string;
+    cachedChunks?: number;
+    newlyEmbeddedChunks?: number;
+    totalCandidateChunks?: number;
+    rerankApplied?: boolean;
   } | null> {
     if (!isTauriRuntime()) return null;
     return invoke('kb_search_hybrid', {
@@ -511,6 +553,51 @@ export const backendClient = {
       rerankModel: params.rerankModel ?? null,
       proxy: params.proxy,
     });
+  },
+
+  async getKnowledgeEmbeddingStatus(
+    bookId: string,
+    embeddingModel: {
+      id: string;
+      name: string;
+      protocol: string;
+      baseUrl: string;
+      modelName: string;
+      contextWindow: number;
+      isLocal: boolean;
+    },
+  ): Promise<{
+    totalChunks: number;
+    indexedChunks: number;
+    newlyEmbedded: number;
+    modelName: string;
+    ready: boolean;
+  } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('kb_embedding_status', { bookId, embeddingModel });
+  },
+
+  async syncKnowledgeEmbeddings(
+    bookId: string,
+    embeddingModel: {
+      id: string;
+      name: string;
+      protocol: string;
+      baseUrl: string;
+      modelName: string;
+      contextWindow: number;
+      isLocal: boolean;
+    },
+    proxy: { enabled: boolean; type: 'http' | 'socks5'; host: string; port: number },
+  ): Promise<{
+    totalChunks: number;
+    indexedChunks: number;
+    newlyEmbedded: number;
+    modelName: string;
+    ready: boolean;
+  } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('kb_sync_embeddings', { bookId, embeddingModel, proxy });
   },
 
   async exportPortableArchive(bookId: string, destPath: string): Promise<string | null> {

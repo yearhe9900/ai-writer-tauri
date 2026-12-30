@@ -122,8 +122,9 @@ export function LibraryView() {
     return { totalWords, finalizedCount, openThreads, progress };
   }, [selectedBook]);
 
+  const enabledModels = settings.models.filter((m) => m.enabled !== false);
   const defaultModel =
-    settings.models.find((m) => m.id === settings.defaultModelId) ?? settings.models[0] ?? null;
+    enabledModels.find((m) => m.id === settings.defaultModelId) ?? enabledModels[0] ?? null;
 
   return (
     <div className={books.length === 0 ? 'library-empty-layout' : 'library-layout'}>
@@ -396,7 +397,11 @@ export function LibraryView() {
                         </span>
                       </div>
                       <div className="book-card-body">
-                        <div className="book-card-sub">{book.subtitle || '暂无副标题'}</div>
+                        {(book.subtitle || book.setup.logline || book.setup.genre) && (
+                          <div className="book-card-sub">
+                            {book.subtitle || book.setup.logline || book.setup.genre}
+                          </div>
+                        )}
                         <div className="book-card-meta">
                           <span>{words.toLocaleString()} 字</span>
                           <span>

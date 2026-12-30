@@ -1,8 +1,11 @@
 import { FieldCandidateItem } from '../types/novel';
 import { uid } from './format';
 
-const FIELD_BLOCK_CLOSED_RE = /```inkwell-field\s*\n([\s\S]*?)```/gi;
-const FIELD_BLOCK_OPEN_RE = /```inkwell-field[\s\S]*$/i;
+const FIELD_BLOCK_CLOSED_RE = /```inkwell-field\s*([\s\S]*?)```/gi;
+const FIELD_XML_CLOSED_RE =
+  /(?:<tool_call>\s*)?<inkwell-field(?:\s[^>]*)?>([\s\S]*?)<\/inkwell-field>(?:\s*<\/tool_call>)?/gi;
+const FIELD_BLOCK_OPEN_RE =
+  /(?:```inkwell-field[\s\S]*$|(?:<tool_call>\s*)?<inkwell-field[\s\S]*$)/i;
 
 export interface ParsedFieldReply {
   displayText: string;
@@ -131,6 +134,12 @@ export function splitFieldCandidateBlocks(rawText: string, isStreaming = false):
   const candidates: FieldCandidateItem[] = [];
   const closedRe = new RegExp(FIELD_BLOCK_CLOSED_RE.source, 'gi');
   let cleaned = rawText.replace(closedRe, (_, body: string) => {
+    candidates.push(...normalizeCandidateRecords(body));
+    return '';
+  });
+
+  const xmlClosedRe = new RegExp(FIELD_XML_CLOSED_RE.source, 'gi');
+  cleaned = cleaned.replace(xmlClosedRe, (_, body: string) => {
     candidates.push(...normalizeCandidateRecords(body));
     return '';
   });

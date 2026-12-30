@@ -3,9 +3,9 @@ import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import { ToastMessage, useAppStore } from '../store/useAppStore';
 
 const AUTO_DISMISS_MS: Record<ToastMessage['tone'], number> = {
-  info: 4200,
-  success: 4000,
-  warn: 5800,
+  info: 2000,
+  success: 2000,
+  warn: 3200,
 };
 
 const TONE_TITLE: Record<ToastMessage['tone'], string> = {
@@ -16,10 +16,11 @@ const TONE_TITLE: Record<ToastMessage['tone'], string> = {
 
 export function ToastHost() {
   const { toasts, dismissToast, clearToasts } = useAppStore();
-  const [expanded, setExpanded] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const timersRef = useRef<Map<string, number>>(new Map());
+  const expanded = hovered && toasts.length > 1;
 
-  // 悬停展开时暂停自动消失；收起后为当前通知重新安排自动消失
+  // 鼠标悬停时暂停自动消失；移开后按剩余时长尽快收起（不重置整段倒计时）
   useEffect(() => {
     const clearAllTimers = () => {
       for (const timer of timersRef.current.values()) {
@@ -28,7 +29,7 @@ export function ToastHost() {
       timersRef.current.clear();
     };
 
-    if (expanded || toasts.length === 0) {
+    if (hovered || toasts.length === 0) {
       clearAllTimers();
       return clearAllTimers;
     }
@@ -41,25 +42,27 @@ export function ToastHost() {
       }
     }
 
+    const now = Date.now();
     for (const item of toasts) {
       if (!timersRef.current.has(item.id)) {
-        const delay = AUTO_DISMISS_MS[item.tone] ?? 4200;
+        const total = AUTO_DISMISS_MS[item.tone] ?? 2000;
+        const remaining = Math.max(600, total - Math.max(0, now - item.createdAt));
         const timer = window.setTimeout(() => {
           timersRef.current.delete(item.id);
           dismissToast(item.id);
-        }, delay);
+        }, remaining);
         timersRef.current.set(item.id, timer);
       }
     }
 
     return undefined;
-  }, [toasts, expanded, dismissToast]);
+  }, [toasts, hovered, dismissToast]);
 
   useEffect(() => {
-    if (toasts.length <= 1 && expanded) {
-      setExpanded(false);
+    if (toasts.length === 0 && hovered) {
+      setHovered(false);
     }
-  }, [toasts.length, expanded]);
+  }, [toasts.length, hovered]);
 
   if (!toasts.length) return null;
 
@@ -72,8 +75,8 @@ export function ToastHost() {
       className={`toast-stack-host ${expanded ? 'is-expanded' : ''}`}
       role="status"
       aria-live="polite"
-      onMouseEnter={() => setExpanded(true)}
-      onMouseLeave={() => setExpanded(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
     >
       {stackCount > 1 && (
         <div className="toast-stack-controls">
@@ -84,7 +87,7 @@ export function ToastHost() {
             type="button"
             className="toast-clear-pill"
             onClick={() => {
-              setExpanded(false);
+              setHovered(false);
               clearToasts();
             }}
           >

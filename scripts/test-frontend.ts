@@ -37,6 +37,7 @@ import {
   splitAssistantChoiceBlock,
 } from '../src/utils/agentChoices.ts';
 import {
+  buildBatchHealthTodoPrompt,
   buildStoryBibleMarkdown,
   groupItemsByVolume,
   runBookHealthAudit,
@@ -47,6 +48,12 @@ import {
   resolveEffectiveAntiAiRuleIds,
   scanAntiAiSignals,
 } from '../src/utils/antiAiRules.ts';
+import {
+  buildWikiIndexMarkdown,
+  extractWikiLinks,
+  parseAndMergeWikiCompile,
+  selectRelevantWikiEntries,
+} from '../src/utils/wikiEngine.ts';
 import {
   extractMustAppearMarkers,
   filterThreadsForDraftContext,
@@ -975,6 +982,12 @@ test('bookInsights groups volumes, detects health conflicts, and exports Story B
   assert.ok(kinds.has('unrevealed-secret'));
   assert.ok(kinds.has('empty-blueprint'));
 
+  const batchPrompt = buildBatchHealthTodoPrompt(book, findings);
+  assert.ok(batchPrompt.includes('批量办理'));
+  assert.ok(batchPrompt.includes('read_chapter'));
+  assert.ok(batchPrompt.includes('upsert_blueprint'));
+  assert.ok(batchPrompt.includes('update_thread'));
+
   const bible = buildStoryBibleMarkdown(book);
   assert.ok(bible.includes('# 《雾城钟声》作品设定圣经'));
   assert.ok(bible.includes('第一卷 · 雾起'));
@@ -1103,4 +1116,185 @@ test('S8 Fact Ledger & Key Items integrate into health audit and Story Bible exp
   assert.ok(bible.includes('主角在旧书铺买下青铜印章'));
   assert.ok(bible.includes('关键器物与资源流向'));
   assert.ok(bible.includes('青铜渡船票'));
+});
+
+test('LLM Wiki engine compiles safely, protects author entries, enforces asOfChapter spoiler guard, and expands [[links]]', async () => {
+  const existingState = {
+    entries: [
+      {
+        id: 'w-author',
+        title: '潮汐公会',
+        category: 'faction' as const,
+        aliases: ['旧公会'],
+        summary: '作者手写原版定义',
+        content: '掌控雾港灯塔的古老行会，守则见 [[雾钟戒律]]。',
+        relatedTitles: ['雾钟戒律'],
+        sourceDocIds: ['d1'],
+        source: 'author' as const,
+        confirmed: true,
+        updatedAt: '',
+      },
+      {
+        id: 'w-rule',
+        title: '雾钟戒律',
+        category: 'rule' as const,
+        summary: '大潮前夜禁入钟楼',
+        content: '凡违背戒律者剥夺引航权。',
+        relatedTitles: [],
+        sourceDocIds: ['d1'],
+        source: 'author' as const,
+        confirmed: true,
+        updatedAt: '',
+      },
+      {
+        id: 'w-future',
+        title: '海底旧城真相',
+        category: 'history' as const,
+        summary: '第12章才揭晓的秘密',
+        content: 'FUTURE_WIKI_SPOILER',
+        relatedTitles: [],
+        sourceDocIds: ['d1'],
+        asOfChapter: 12,
+        source: 'author' as const,
+        confirmed: true,
+        updatedAt: '',
+      },
+    ],
+    conflicts: [],
+  };
+
+  // Extract [[links]]
+  assert.deepEqual(extractWikiLinks('详见 [[雾钟戒律]] 与 [[潮汐公会]]，以及 [[雾钟戒律]]'), [
+    '雾钟戒律',
+    '潮汐公会',
+  ]);
+
+  // Index and selection respect asOfChapter spoiler guard & 1-hop link expansion
+  const indexMd = buildWikiIndexMarkdown(existingState.entries, 4, { onlyConfirmed: true });
+  assert.ok(indexMd.includes('潮汐公会'));
+  assert.ok(!indexMd.includes('海底旧城真相'));
+
+  const picked = selectRelevantWikiEntries(existingState.entries, '旧公会', 4, 3, true);
+  assert.equal(picked.length, 2);
+  assert.equal(picked[0].title, '潮汐公会');
+  assert.equal(picked[1].title, '雾钟戒律'); // 1-hop expanded via [[雾钟戒律]]
+
+  // Parse & merge protects author-written entry without silent overwrite
+  const llmJson = JSON.stringify({
+    entries: [
+      {
+        title: '潮汐公会',
+        category: 'faction',
+        summary: 'AI 提炼版摘要',
+        content: 'AI 提炼的新内容',
+        relatedTitles: ['雾钟戒律'],
+        sourceDocIds: ['d2'],
+      },
+      {
+        title: '黑潮码头',
+        category: 'location',
+        summary: '废弃的旧货轮停泊区',
+        content: '由 [[潮汐公会]] 暗中封锁。',
+        relatedTitles: [],
+        sourceDocIds: ['d2'],
+      },
+    ],
+    conflicts: [
+      {
+        topic: '雾钟建成年份',
+        description: '港口志写 1920 年，手记写 1905 年',
+        sourceDocTitles: ['港口志.md', '手记.md'],
+      },
+    ],
+  });
+
+  const merged = parseAndMergeWikiCompile(
+    llmJson,
+    existingState,
+    [{ id: 'd2', title: '手记.md', materialRole: 'author-material', content: '...', chunks: [], updatedAt: '' }],
+    'incremental',
+  );
+  assert.equal(merged.parseOk, true);
+  assert.equal(merged.conflictCount, 1);
+  // Original author entry untouched
+  const origAuthor = merged.nextState.entries.find((e) => e.id === 'w-author');
+  assert.equal(origAuthor?.summary, '作者手写原版定义');
+  // AI colliding entry saved as separate unconfirmed suggestion
+  const aiSug = merged.nextState.entries.find((e) => e.title === '潮汐公会（AI 整理建议）');
+  assert.ok(aiSug);
+  assert.equal(aiSug?.confirmed, false);
+  // New entry extracted [[潮汐公会]] into relatedTitles
+  const newDock = merged.nextState.entries.find((e) => e.title === '黑潮码头');
+  assert.ok(newDock?.relatedTitles.includes('潮汐公会'));
+
+  // Agent read_wiki_entry tool works and enforces spoiler boundary
+  const readRes = await executeAgentReadTools(
+    [{ tool: 'read_wiki_entry', params: { title: '潮汐公会' } }],
+    {
+      id: 'b-wiki',
+      title: '雾城钟声',
+      subtitle: '',
+      coverTone: 'slate',
+      createdAt: '',
+      updatedAt: '',
+      setup: {
+        genre: '悬疑',
+        audience: '',
+        writingLanguage: 'zh',
+        targetChapters: 10,
+        wordsPerChapter: 3000,
+        logline: '',
+        styleNotes: '',
+        mustAppearRules: '',
+      },
+      storySecrets: [],
+      architecture: {
+        premise: '',
+        premiseConfirmed: false,
+        worldview: '',
+        worldviewConfirmed: false,
+        outline: '',
+        outlineConfirmed: false,
+        suggestions: [],
+      },
+      characters: [],
+      characterProposals: [],
+      threads: [],
+      blueprints: [],
+      blueprintSuggestions: [],
+      chapters: [],
+      trash: [],
+      knowledge: [],
+      referenceArchives: [],
+      wiki: merged.nextState,
+    },
+    4,
+  );
+  assert.equal(readRes.traces.length, 1);
+  assert.equal(readRes.traces[0].tool, 'read_wiki_entry');
+  assert.ok(readRes.observationText.includes('掌控雾港灯塔的古老行会'));
+  assert.ok(!readRes.observationText.includes('FUTURE_WIKI_SPOILER'));
+});
+
+test('XML tool_call wrappers are parsed cleanly across inkwell-read, inkwell-action, and inkwell-choices', () => {
+  const xmlRead =
+    '我先读取第 1、2 章正文，再补蓝图。 <tool_call>\n<inkwell-read>{"calls": [{"tool": "read_chapter", "chapterNumber": 1, "maxChars": 2400}, {"tool": "read_chapter", "chapterNumber": 2, "maxChars": 2400}]}</inkwell-read>';
+  const parsedRead = splitAssistantReadBlock(xmlRead, false);
+  assert.equal(parsedRead.calls.length, 2);
+  assert.equal(parsedRead.calls[0].tool, 'read_chapter');
+  assert.equal(parsedRead.calls[1].params.chapterNumber, 2);
+  assert.equal(parsedRead.displayText, '我先读取第 1、2 章正文，再补蓝图。');
+
+  const xmlAction =
+    '已为你补齐蓝图。<tool_call><inkwell-action>{"actions":[{"type":"upsert_blueprint","chapterNumber":1,"title":"开篇","goal":"确立古剑修身份"}]}</inkwell-action></tool_call>';
+  const parsedAct = splitAssistantActionBlock(xmlAction);
+  assert.equal(parsedAct.actions.length, 1);
+  assert.equal(parsedAct.actions[0].type, 'upsert_blueprint');
+  assert.equal(parsedAct.displayText, '已为你补齐蓝图。');
+
+  const xmlChoices =
+    '请选择方向：<inkwell-choices>{"question":"接下来怎么写？","options":[{"label":"继续推进"}]}</inkwell-choices>';
+  const parsedChoice = splitAssistantChoiceBlock(xmlChoices, false);
+  assert.ok(parsedChoice.choicePrompt);
+  assert.equal(parsedChoice.displayText, '请选择方向：');
 });

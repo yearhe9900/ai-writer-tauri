@@ -58,9 +58,10 @@ export function TrialSceneModal({ open, onClose, onAdoptAndCreate }: Props) {
     setBusy(true);
     setLiveDraft('');
 
+    const enabledModels = settings.models.filter((m) => m.enabled !== false);
     const model =
-      settings.models.find((m) => m.id === (settings.routing.drafting || settings.defaultModelId)) ??
-      settings.models[0];
+      enabledModels.find((m) => m.id === (settings.routing.drafting || settings.defaultModelId)) ??
+      enabledModels[0];
 
     if (isTauriRuntime() && model) {
       let acc = '';

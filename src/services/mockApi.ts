@@ -471,6 +471,12 @@ export async function mockFetchModelList(preset: ModelConfig['providerPreset']):
     case 'ollama':
     case 'lmstudio':
       return ['qwen3:14b', 'gemma3:12b', 'bge-m3'];
+    case 'antigravity-cli':
+      return ['gemini-4-neon-high', 'gemini-4-carbon-high', 'claude-sonnet-5-5-medium'];
+    case 'opencode-cli':
+      return ['opencode-go/deepseek-v4.1-flash', 'opencode-go/mimo-v2.6-pro'];
+    case 'mimocode-cli':
+      return ['xiaomi/mimo-v2.6-flash', 'xiaomi/mimo-v2.6-pro'];
     default:
       return ['gpt-4.1-mini', 'gpt-4.1', 'claude-3-7-sonnet', 'gemini-2.5-pro'];
   }

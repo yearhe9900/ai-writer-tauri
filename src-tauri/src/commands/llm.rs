@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::llm::cli::{self, DetectedLocalCli};
 use crate::llm::service;
 use crate::llm::types::{LlmHealthResult, LlmMessage, ModelConfig, ProxyConfig};
 use crate::llm::usage::{LlmUsageRecord, LlmUsageSummary};
@@ -9,6 +10,11 @@ use std::time::Instant;
 use tauri::ipc::Channel;
 use tauri::State;
 use uuid::Uuid;
+
+#[tauri::command]
+pub async fn llm_discover_clis() -> Vec<DetectedLocalCli> {
+    cli::discover_local_clis().await
+}
 
 #[tauri::command]
 pub async fn llm_test_connection(

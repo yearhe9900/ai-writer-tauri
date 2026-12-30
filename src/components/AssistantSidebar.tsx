@@ -3,28 +3,19 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowUpRight,
-  AtSign,
-  BookMarked,
-  BookOpen,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
-  FileText,
-  GitBranch,
   ListChecks,
   Play,
   RotateCcw,
-  RotateCw,
   Search,
   Send,
-  Settings,
   Sparkles,
-  Square,
   Trash2,
-  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -50,7 +41,7 @@ import { splitAssistantChoiceBlock } from '../utils/agentChoices';
 import { isConversationalMetaReply, splitFieldCandidateBlocks } from '../utils/fieldCandidates';
 import { splitThinkContent } from '../utils/thinkFilter';
 import { countChineseAndWords } from '../utils/format';
-import { CustomSelect } from './CustomSelect';
+import { AssistantComposer } from './AssistantComposer';
 import { FieldDiff } from './FieldDiff';
 import { MarkdownContent } from './MarkdownContent';
 import { useT } from '../i18n';
@@ -309,7 +300,6 @@ interface MessageRowProps {
     otherText: string,
   ) => void;
   onCopy: (id: string, text: string) => void;
-  onStop: () => void;
   onExecuteActions: (threadKey: string, messageId: string) => void;
   onDismissActions: (threadKey: string, messageId: string) => void;
   onUndoActions: (threadKey: string, messageId: string) => void;
@@ -332,7 +322,6 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
   onUndoCandidate,
   onSubmitChoice,
   onCopy,
-  onStop,
   onExecuteActions,
   onDismissActions,
   onUndoActions,
@@ -448,14 +437,6 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
               <span className="assistant-live-dot" />
               <span>{thinkSplit?.isThinkingNow ? '深度思考中…' : '流式生成中…'}</span>
             </span>
-            <button
-              type="button"
-              className="assistant-inline-stop-btn"
-              onClick={onStop}
-            >
-              <Square size={10} />
-              中断停止
-            </button>
           </div>
         )}
 
@@ -741,25 +722,29 @@ export function AssistantSidebar() {
   const [input, setInput] = useState('');
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
+  const [retryModelId, setRetryModelId] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const activeBook = useMemo(
     () => books.find((b) => b.id === activeBookId) ?? null,
     [books, activeBookId],
   );
+  const enabledModels = useMemo(
+    () => settings.models.filter((m) => m.enabled !== false),
+    [settings.models],
+  );
   const activeModel = useMemo(() => {
     if (assistantModelId) {
-      const m = settings.models.find((x) => x.id === assistantModelId);
+      const m = enabledModels.find((x) => x.id === assistantModelId);
       if (m) return m;
     }
     return (
-      settings.models.find((x) => x.id === settings.defaultModelId) ??
-      settings.models[0] ??
+      enabledModels.find((x) => x.id === settings.defaultModelId) ??
+      enabledModels[0] ??
       null
     );
-  }, [assistantModelId, settings.models, settings.defaultModelId]);
+  }, [assistantModelId, enabledModels, settings.defaultModelId]);
   const mentionCandidates = useMemo<Array<Omit<AssistantContextPin, 'id'> & { sub: string }>>(() => {
     if (!activeBook) return [];
     const list: Array<Omit<AssistantContextPin, 'id'> & { sub: string }> = [];
@@ -816,6 +801,10 @@ export function AssistantSidebar() {
   const monitoredRun = isRunMonitorMode
     ? runs.find((r) => r.id === assistantFieldTarget?.runId) ?? null
     : null;
+
+  useEffect(() => {
+    setRetryModelId(monitoredRun?.retryPayload?.modelId ?? '');
+  }, [monitoredRun?.id]);
   const isFieldMode = Boolean(assistantFieldTarget);
   const threadKey = assistantFieldTarget
     ? assistantFieldTarget.threadKey
@@ -825,7 +814,6 @@ export function AssistantSidebar() {
     : (assistantThreads[threadKey] ?? []);
   const hasStreamingMsg = messages.some((m) => m.status === 'streaming');
   const isStreaming = assistantStreamingThreadKey !== null || hasStreamingMsg;
-  const isStreamingHere = assistantStreamingThreadKey === threadKey || hasStreamingMsg;
 
   const lastMsgLen = messages[messages.length - 1]?.content.length ?? 0;
 
@@ -842,22 +830,8 @@ export function AssistantSidebar() {
   }, [assistantOpen, messages.length, lastMsgLen]);
 
   useEffect(() => {
-    if (assistantOpen) {
-      inputRef.current?.focus();
-    }
-  }, [assistantOpen]);
-
-  useEffect(() => {
     if (!assistantFieldTarget) return;
     setInput(assistantFieldTarget.draftPrompt);
-    window.requestAnimationFrame(() => {
-      const el = inputRef.current;
-      if (el) {
-        el.focus();
-        const len = el.value.length;
-        el.setSelectionRange(len, len);
-      }
-    });
   }, [assistantFieldTarget?.nonce]);
 
   const handleCopy = useCallback(
@@ -931,18 +905,22 @@ export function AssistantSidebar() {
 
   if (!assistantOpen) return null;
 
-  const modelOptions = [
-    {
-      value: '',
-      label: settings.models.length
-        ? `跟随默认（${settings.models.find((m) => m.id === settings.defaultModelId)?.name ?? settings.models[0].name}）`
-        : '暂未配置模型',
-    },
-    ...settings.models.map((m) => ({
-      value: m.id,
-      label: `${m.name}（${m.modelName}）`,
-    })),
-  ];
+  const defaultModelName =
+    enabledModels.find((m) => m.id === settings.defaultModelId)?.name ??
+    enabledModels[0]?.name ??
+    '';
+
+  const runDefaultModelId =
+    monitoredRun?.taskType === 'review'
+      ? settings.routing.review || settings.defaultModelId
+      : monitoredRun?.taskType === 'draft' || monitoredRun?.taskType === 'batch-draft'
+        ? settings.routing.drafting || settings.defaultModelId
+        : settings.defaultModelId;
+  const runDefaultModelName =
+    enabledModels.find((m) => m.id === runDefaultModelId)?.name ?? defaultModelName;
+  const activeRunModel = retryModelId
+    ? enabledModels.find((m) => m.id === retryModelId) ?? activeModel
+    : enabledModels.find((m) => m.id === runDefaultModelId) ?? activeModel;
 
   const handleSend = () => {
     const trimmed = input.trim();
@@ -951,6 +929,21 @@ export function AssistantSidebar() {
     setAtPickerOpen(false);
     setAtQuery('');
     void sendAssistantMessage(trimmed);
+  };
+
+  const handleRunFollowUp = () => {
+    const trimmed = input.trim();
+    if (!trimmed || !monitoredRun) return;
+    const snippet = monitoredRun.streamOutput.trim().slice(0, 800);
+    const errNote = monitoredRun.errorMessage
+      ? `\n（错误提示：${monitoredRun.errorMessage}）`
+      : '';
+    const prompt = snippet
+      ? `【接续运行任务：${monitoredRun.title}】${errNote}\n\n我的问题/要求：${trimmed}\n\n本次任务已产出片段供参考：\n${snippet}${monitoredRun.streamOutput.trim().length > 800 ? '…' : ''}`
+      : `【接续运行任务：${monitoredRun.title}】${errNote}\n\n我的问题/要求：${trimmed}`;
+    setInput('');
+    clearAssistantFieldTarget();
+    void sendAssistantMessage(prompt);
   };
 
   const handleInputChange = (nextVal: string) => {
@@ -971,7 +964,6 @@ export function AssistantSidebar() {
     setInput((prev) => prev.replace(/(?:^|\s)@[^\s@]{0,20}$/, (m) => (m.startsWith(' ') ? ' ' : '')));
     setAtPickerOpen(false);
     setAtQuery('');
-    inputRef.current?.focus();
   };
 
   const quickPrompts =
@@ -1044,30 +1036,6 @@ export function AssistantSidebar() {
           </div>
         </div>
         <div className="row" style={{ gap: 4, flexShrink: 0 }}>
-          {isRunMonitorMode && monitoredRun?.status === 'running' && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              style={{ height: 24, padding: '0 8px', fontSize: 11, whiteSpace: 'nowrap' }}
-              onClick={() => cancelRun(monitoredRun.id)}
-              title="立即中断当前运行任务"
-            >
-              <Square size={10} />
-              停止
-            </button>
-          )}
-          {!isRunMonitorMode && isStreaming && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              style={{ height: 24, padding: '0 8px', fontSize: 11, whiteSpace: 'nowrap' }}
-              onClick={stopAssistantStream}
-              title="立即中断当前 AI 生成"
-            >
-              <Square size={10} />
-              停止
-            </button>
-          )}
           {!isRunMonitorMode && messages.length > 0 && (
             <button
               type="button"
@@ -1088,60 +1056,6 @@ export function AssistantSidebar() {
           </button>
         </div>
       </div>
-
-      {!isRunMonitorMode && (
-        <div className="assistant-toolbar">
-          <div className="row" style={{ gap: 6, width: '100%' }}>
-            <CustomSelect
-              style={{ flex: 1, minWidth: 0 }}
-              value={assistantModelId}
-              onChange={setAssistantModelId}
-              options={modelOptions}
-              ariaLabel="AI 助手模型选择"
-            />
-            {settings.models.length === 0 && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => setSettingsOpen(true, 'models')}
-                title="配置 AI 模型"
-              >
-                <Settings size={13} />
-                配置
-              </button>
-            )}
-          </div>
-
-          {!isFieldMode && (
-            <div className="assistant-toolbar-flags">
-              <label
-                className="assistant-context-toggle"
-                title="开启后，AI 返回创建作品、更新梗概、添加角色/蓝图或触发工作流等指令时自动执行；关闭后需点击确认再执行"
-              >
-                <input
-                  type="checkbox"
-                  checked={assistantAutoExecute}
-                  onChange={(e) => setAssistantAutoExecute(e.target.checked)}
-                />
-                <Zap size={12} />
-                <span>自动执行操作</span>
-              </label>
-
-              {activeBook && (
-                <label className="assistant-context-toggle">
-                  <input
-                    type="checkbox"
-                    checked={assistantIncludeContext}
-                    onChange={(e) => setAssistantIncludeContext(e.target.checked)}
-                  />
-                  <BookOpen size={12} />
-                  <span>附带第 {activeChapterNumber} 章上下文</span>
-                </label>
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {assistantFieldTarget && (
         <div className="assistant-field-banner">
@@ -1227,31 +1141,6 @@ export function AssistantSidebar() {
               {monitoredRun.errorMessage && (
                 <div className="run-dir-error">{monitoredRun.errorMessage}</div>
               )}
-
-              {(monitoredRun.status === 'failed' || monitoredRun.status === 'cancelled') && (
-                <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
-                  {(monitoredRun.taskType === 'draft' ||
-                    monitoredRun.taskType === 'batch-draft' ||
-                    Boolean(monitoredRun.recoveryCandidate?.trim())) && (
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => void continueRun(monitoredRun.id)}
-                    >
-                      <Play size={12} />
-                      {monitoredRun.recoveryCandidate ? '续写未完部分' : '继续任务'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => void retryRun(monitoredRun.id)}
-                  >
-                    <RotateCw size={12} />
-                    重新尝试
-                  </button>
-                </div>
-              )}
             </div>
 
             {monitoredRun.thinkingOutput && (
@@ -1336,8 +1225,7 @@ export function AssistantSidebar() {
           </div>
         )
       ) : (
-        <>
-          <div className="assistant-messages" ref={listRef}>
+        <div className="assistant-messages" ref={listRef}>
         {messages.length === 0 ? (
           <div className="assistant-empty">
             <div className="assistant-empty-lead">
@@ -1407,7 +1295,6 @@ export function AssistantSidebar() {
               onUndoCandidate={undoFieldCandidate}
               onSubmitChoice={handleChoiceSubmit}
               onCopy={handleCopy}
-              onStop={stopAssistantStream}
               onExecuteActions={executeAssistantMessageActions}
               onDismissActions={dismissAssistantMessageActions}
               onUndoActions={handleUndo}
@@ -1416,152 +1303,101 @@ export function AssistantSidebar() {
           ))
         )}
       </div>
+      )}
 
-      <div className="assistant-composer">
-        {!isFieldMode && activeBook && (
-          <div className="assistant-context-bar">
-            <div className="assistant-context-pins-row">
-              <button
-                type="button"
-                className={`assistant-at-btn ${atPickerOpen ? 'is-active' : ''}`}
-                onClick={() => {
-                  setAtPickerOpen((v) => !v);
-                  setAtQuery('');
-                }}
-                title="引用章节、角色、伏笔或知识库资料到本轮上下文（输入 @ 也可触发）"
-              >
-                <AtSign size={11} />
-                <span>引用</span>
-              </button>
-              {assistantContextPins.map((pin) => (
-                <span key={pin.id} className="assistant-pin-pill">
-                  <span>@{pin.label}</span>
-                  <button
-                    type="button"
-                    className="assistant-pin-remove"
-                    aria-label={`移除引用 ${pin.label}`}
-                    onClick={() => removeAssistantContextPin(pin.id)}
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              ))}
-            </div>
-            <div
-              className={`assistant-budget-pill is-${contextBudget.level}`}
-              title={`本轮估算上下文约 ${contextBudget.estimatedTokens.toLocaleString()} tokens / 模型窗口 ${contextBudget.modelWindow.toLocaleString()} tokens（${contextBudget.ratioPct}%）`}
-            >
-              <span>
-                ~{(contextBudget.estimatedTokens / 1000).toFixed(1)}k /{' '}
-                {Math.round(contextBudget.modelWindow / 1000)}k
-              </span>
-              <span className="assistant-budget-track">
-                <span
-                  className="assistant-budget-fill"
-                  style={{ width: `${Math.max(4, contextBudget.ratioPct)}%` }}
-                />
-              </span>
-            </div>
-          </div>
-        )}
-
-        {atPickerOpen && !isFieldMode && activeBook && (
-          <div className="assistant-at-popover" role="listbox" aria-label="引用全书上下文">
-            <div className="assistant-at-head">
-              <span>@ 引用全书上下文（自动排除拆书参考与未来定稿）</span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon btn-sm"
-                style={{ width: 20, height: 20 }}
-                onClick={() => setAtPickerOpen(false)}
-              >
-                <X size={11} />
-              </button>
-            </div>
-            <div className="assistant-at-list">
-              {mentionCandidates.length > 0 ? (
-                mentionCandidates.map((item) => (
-                  <button
-                    key={`${item.kind}-${item.refId}`}
-                    type="button"
-                    className="assistant-at-item"
-                    onClick={() => handlePickMention(item)}
-                  >
-                    <span className="row" style={{ gap: 6, minWidth: 0 }}>
-                      {item.kind === 'chapter' && <FileText size={12} />}
-                      {item.kind === 'character' && <Users size={12} />}
-                      {item.kind === 'thread' && <GitBranch size={12} />}
-                      {item.kind === 'knowledge' && <BookMarked size={12} />}
-                      <span className="assistant-at-label">{item.label}</span>
-                    </span>
-                    <span className="assistant-at-sub">{item.sub}</span>
-                  </button>
-                ))
-              ) : (
-                <div className="assistant-at-empty">暂无可引用的匹配条目</div>
-              )}
-            </div>
-          </div>
-        )}
-
-        <textarea
-          ref={inputRef}
-          className="assistant-input"
-          rows={3}
+      {/* 全站唯一统一的底部悬浮问答与模型切换栏（覆盖主助手、子场景与任务监视） */}
+      {(!isRunMonitorMode || monitoredRun) && (
+        <AssistantComposer
+          input={input}
           placeholder={
-            assistantFieldTarget?.mode === 'character-chat'
-              ? `直接向 ${assistantFieldTarget.fieldLabel} 提问，或给一个临时场景试探 ta 的反应…`
-              : assistantFieldTarget?.mode === 'field'
-                ? `输入对「${assistantFieldTarget.fieldLabel}」的要求（如：写 2 版备选、更简短、直接用方案一）…`
-              : assistantFieldTarget?.mode === 'blueprint-check'
-                ? '继续追问蓝图问题，或让 AI 补全并写入指定章节蓝图…'
-                : assistantFieldTarget?.mode === 'knowledge-qa'
-                  ? '提问知识库设定、核查冲突，或让 AI 整理新资料写入知识库…'
-                  : activeBook
-                    ? '输入问题或创作想法（输入 @ 可精准引用章节/角色/资料，Enter 发送）…'
-                    : t('assistantPlaceholder')
+            isRunMonitorMode
+              ? '针对本次任务结果继续追问，或在下方切换模型重试…'
+              : assistantFieldTarget?.mode === 'character-chat'
+                ? `直接向 ${assistantFieldTarget.fieldLabel} 提问，或给一个临时场景试探 ta 的反应…`
+                : assistantFieldTarget?.mode === 'field'
+                  ? `输入对「${assistantFieldTarget.fieldLabel}」的要求（如：写 2 版备选、更简短）…`
+                  : assistantFieldTarget?.mode === 'blueprint-check'
+                    ? '继续追问蓝图问题，或让 AI 补全并写入指定章节蓝图…'
+                    : assistantFieldTarget?.mode === 'knowledge-qa'
+                      ? '提问知识库设定、核查冲突，或让 AI 整理新资料写入知识库…'
+                      : activeBook
+                        ? '输入问题或创作想法（输入 @ 引用章节/角色/资料）…'
+                        : t('assistantPlaceholder')
           }
-          value={input}
-          onChange={(e) => handleInputChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && atPickerOpen) {
-              e.preventDefault();
-              setAtPickerOpen(false);
-              return;
-            }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              handleSend();
-            }
+          onInputChange={handleInputChange}
+          onSubmit={isRunMonitorMode ? handleRunFollowUp : handleSend}
+          isStreaming={isRunMonitorMode ? monitoredRun?.status === 'running' : isStreaming}
+          onStop={
+            isRunMonitorMode && monitoredRun
+              ? () => cancelRun(monitoredRun.id)
+              : stopAssistantStream
+          }
+          models={enabledModels}
+          selectedModelId={
+            isRunMonitorMode
+              ? enabledModels.some((m) => m.id === retryModelId)
+                ? retryModelId
+                : ''
+              : enabledModels.some((m) => m.id === assistantModelId)
+                ? assistantModelId
+                : ''
+          }
+          defaultModelName={isRunMonitorMode ? runDefaultModelName : defaultModelName}
+          activeModel={isRunMonitorMode ? activeRunModel : activeModel}
+          onSelectModel={isRunMonitorMode ? setRetryModelId : setAssistantModelId}
+          onOpenModelSettings={() => setSettingsOpen(true, 'models')}
+          showMainControls={!isFieldMode}
+          hasActiveBook={Boolean(activeBook)}
+          activeChapterNumber={activeChapterNumber}
+          contextPins={assistantContextPins}
+          onRemoveContextPin={removeAssistantContextPin}
+          mentionCandidates={mentionCandidates}
+          atPickerOpen={atPickerOpen}
+          onToggleAtPicker={(open) => {
+            setAtPickerOpen(open);
+            if (open) setAtQuery('');
           }}
+          onPickMention={handlePickMention}
+          autoExecute={assistantAutoExecute}
+          onChangeAutoExecute={setAssistantAutoExecute}
+          includeContext={assistantIncludeContext}
+          onChangeIncludeContext={setAssistantIncludeContext}
+          contextBudget={contextBudget}
+          runMode={
+            isRunMonitorMode && monitoredRun
+              ? {
+                  canRetry:
+                    monitoredRun.status !== 'running' &&
+                    [
+                      'draft',
+                      'batch-draft',
+                      'review',
+                      'revise',
+                      'annotate-batch',
+                      'blueprint-check',
+                    ].includes(monitoredRun.taskType),
+                  canContinue:
+                    (monitoredRun.status === 'failed' ||
+                      monitoredRun.status === 'cancelled') &&
+                    (monitoredRun.taskType === 'draft' ||
+                      monitoredRun.taskType === 'batch-draft' ||
+                      Boolean(monitoredRun.recoveryCandidate?.trim())),
+                  continueLabel: monitoredRun.recoveryCandidate ? '续写' : '继续',
+                  retryLabel:
+                    retryModelId &&
+                    settings.models.find((m) => m.id === retryModelId)?.name !==
+                      monitoredRun.modelName
+                      ? '换模重试'
+                      : '重试',
+                  onRetry: () => void retryRun(monitoredRun.id, retryModelId || undefined),
+                  onContinue: () => void continueRun(monitoredRun.id),
+                }
+              : undefined
+          }
+          sendTitle={isRunMonitorMode ? '带入主助手继续追问 (Enter)' : `${t('assistantSend')} (Enter)`}
+          stopTitle={isRunMonitorMode ? '中断当前任务' : t('assistantStop')}
+          autoFocusKey={assistantFieldTarget?.nonce ?? (assistantOpen ? 'open' : false)}
         />
-        <div className="assistant-composer-bar">
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {isStreamingHere ? '正在流式回复…' : '⌘⇧L 收起/展开'}
-          </span>
-          {isStreaming ? (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              onClick={stopAssistantStream}
-            >
-              <Square size={12} />
-              {t('assistantStop')}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={!input.trim()}
-              onClick={handleSend}
-            >
-              <Send size={12} />
-              {t('assistantSend')}
-            </button>
-          )}
-        </div>
-      </div>
-        </>
       )}
     </aside>
   );

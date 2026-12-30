@@ -1003,14 +1003,20 @@ export function ChaptersView({ book }: Props) {
                     <span className={`badge ${st.cls}`}>{st.text}</span>
                   </div>
                   <div className="list-row-meta">
-                    <span>{countChineseAndWords(ch.content).toLocaleString()} 字</span>
-                    <span>
-                      {ch.reviews.filter((r) => !r.resolved).length > 0
-                        ? `${ch.reviews.filter((r) => !r.resolved).length} 条意见`
-                        : ch.versions.length > 0
-                          ? `${ch.versions.length} 版`
-                          : '—'}
-                    </span>
+                    {(() => {
+                      const words = countChineseAndWords(ch.content);
+                      const openReviews = ch.reviews.filter((r) => !r.resolved).length;
+                      return (
+                        <>
+                          <span>{words > 0 ? `${words.toLocaleString()} 字` : '尚未动笔'}</span>
+                          {openReviews > 0 ? (
+                            <span style={{ color: 'var(--ochre)' }}>{openReviews} 条意见</span>
+                          ) : ch.versions.length > 1 ? (
+                            <span>{ch.versions.length} 版</span>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                   </div>
                 </button>
               );
@@ -1055,7 +1061,9 @@ export function ChaptersView({ book }: Props) {
               <Trash2 size={13} />
               回收站
             </span>
-            <span className="badge badge-neutral">{book.trash.length}</span>
+            {book.trash.length > 0 && (
+              <span className="badge badge-neutral">{book.trash.length}</span>
+            )}
           </button>
         </div>
       </div>
@@ -2037,18 +2045,25 @@ export function ChaptersView({ book }: Props) {
         />
         <aside className="inspector-pane">
           <div className="tabs">
-            <button className={`tab-btn ${inspectorTab === 'review' ? 'active' : ''}`} onClick={() => setInspectorTab('review')}>
-              <Wand2 size={13} />
-              审稿 ({chapter.reviews.filter((r) => !r.resolved).length})
-            </button>
-            <button className={`tab-btn ${inspectorTab === 'annotations' ? 'active' : ''}`} onClick={() => setInspectorTab('annotations')}>
-              <MessageSquarePlus size={13} />
-              批注 ({openAnnCount})
-            </button>
-            <button className={`tab-btn ${inspectorTab === 'versions' ? 'active' : ''}`} onClick={() => setInspectorTab('versions')}>
-              <History size={13} />
-              版本 ({chapter.versions.length})
-            </button>
+            {(() => {
+              const openReviews = chapter.reviews.filter((r) => !r.resolved).length;
+              return (
+                <>
+                  <button className={`tab-btn ${inspectorTab === 'review' ? 'active' : ''}`} onClick={() => setInspectorTab('review')}>
+                    <Wand2 size={13} />
+                    审稿{openReviews > 0 ? ` (${openReviews})` : ''}
+                  </button>
+                  <button className={`tab-btn ${inspectorTab === 'annotations' ? 'active' : ''}`} onClick={() => setInspectorTab('annotations')}>
+                    <MessageSquarePlus size={13} />
+                    批注{openAnnCount > 0 ? ` (${openAnnCount})` : ''}
+                  </button>
+                  <button className={`tab-btn ${inspectorTab === 'versions' ? 'active' : ''}`} onClick={() => setInspectorTab('versions')}>
+                    <History size={13} />
+                    版本{chapter.versions.length > 0 ? ` (${chapter.versions.length})` : ''}
+                  </button>
+                </>
+              );
+            })()}
           </div>
 
           <div className="inspector-scroll">

@@ -3,7 +3,7 @@ use crate::domain::secrets::{
     PlotThreadInput, StorySecret,
 };
 use crate::llm::types::LlmMessage;
-use crate::retrieval::search::{search_knowledge_lanes, KnowledgeDocInput};
+use crate::retrieval::search::{search_knowledge_lanes, KnowledgeDocInput, LaneSearchResult};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -760,6 +760,127 @@ fn build_fact_ledger_section(book: &Value, chapter_number: i64, is_en: bool) -> 
     )
 }
 
+fn build_wiki_sections(
+    book: &Value,
+    chapter_number: i64,
+    query_seed: &str,
+    is_en: bool,
+) -> (String, String, usize, usize) {
+    let Some(entries) = book
+        .get("wiki")
+        .and_then(|w| w.get("entries"))
+        .and_then(|v| v.as_array())
+    else {
+        return (String::new(), String::new(), 0, 0);
+    };
+
+    // 仅载入作者已确认且满足防剧透边界（asOfChapter <= chapter_number）的百科词条
+    let visible: Vec<&Value> = entries
+        .iter()
+        .filter(|e| {
+            let confirmed = e.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !confirmed {
+                return false;
+            }
+            if let Some(as_of) = e.get("asOfChapter").and_then(|v| v.as_i64()) {
+                if as_of > chapter_number {
+                    return false;
+                }
+            }
+            !str_field(Some(e), "title").is_empty()
+        })
+        .collect();
+
+    if visible.is_empty() {
+        return (String::new(), String::new(), 0, 0);
+    }
+
+    let mut index_lines = vec![if is_en {
+        format!("[Book Lore Wiki Index ({} entries)]", visible.len())
+    } else {
+        format!("【设定百科总目录（共 {} 条已确认词条）】", visible.len())
+    }];
+    for e in &visible {
+        let title = str_field(Some(e), "title");
+        let summary = str_field(Some(e), "summary");
+        let cat = match str_field(Some(e), "category") {
+            "location" => if is_en { "Location" } else { "地点" },
+            "faction" => if is_en { "Faction" } else { "势力" },
+            "rule" => if is_en { "Rule" } else { "规则" },
+            "history" => if is_en { "History" } else { "历史" },
+            "concept" => if is_en { "Concept" } else { "概念" },
+            _ => if is_en { "Lore" } else { "设定" },
+        };
+        index_lines.push(format!("- [{cat}] {title}：{}", take_chars_head(summary, 70)));
+    }
+    let index_section = index_lines.join("\n");
+
+    // 按当前章种子词挑选最相关的 ≤ 4 条百科正文展开
+    let q_low = query_seed.to_lowercase();
+    let q_chars: Vec<char> = q_low.chars().collect();
+    let mut q_bigrams: Vec<String> = Vec::new();
+    for w in q_chars.windows(2) {
+        let bi: String = w.iter().collect();
+        if !bi.trim().is_empty() && !q_bigrams.contains(&bi) {
+            q_bigrams.push(bi);
+        }
+    }
+
+    let mut scored: Vec<(usize, &Value)> = visible
+        .iter()
+        .map(|e| {
+            let title_low = str_field(Some(e), "title").to_lowercase();
+            let body_low = format!(
+                "{}\n{}",
+                str_field(Some(e), "summary").to_lowercase(),
+                str_field(Some(e), "content").to_lowercase()
+            );
+            let mut score = 0usize;
+            if title_low.chars().count() >= 2 && q_low.contains(&title_low) {
+                score += 60;
+            }
+            if let Some(aliases) = e.get("aliases").and_then(|v| v.as_array()) {
+                for al in aliases.iter().filter_map(|v| v.as_str()) {
+                    let al_low = al.trim().to_lowercase();
+                    if al_low.chars().count() >= 2 && q_low.contains(&al_low) {
+                        score += 45;
+                    }
+                }
+            }
+            for bi in &q_bigrams {
+                if title_low.contains(bi) {
+                    score += 8;
+                } else if body_low.contains(bi) {
+                    score += 2;
+                }
+            }
+            (score, *e)
+        })
+        .filter(|(sc, _)| *sc > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let picked: Vec<&Value> = scored.into_iter().take(4).map(|(_, e)| e).collect();
+    let expanded_count = picked.len();
+    let expanded_section = if picked.is_empty() {
+        String::new()
+    } else {
+        let mut lines = vec![if is_en {
+            "[Expanded Lore Wiki Pages For This Chapter]".to_string()
+        } else {
+            "【本章相关设定百科全文】".to_string()
+        }];
+        for e in &picked {
+            let title = str_field(Some(e), "title");
+            let content = take_chars_head(str_field(Some(e), "content"), 600);
+            lines.push(format!("### {title}\n{content}"));
+        }
+        lines.join("\n\n")
+    };
+
+    (index_section, expanded_section, visible.len(), expanded_count)
+}
+
 fn build_key_items_section(
     book: &Value,
     chapter_number: i64,
@@ -847,12 +968,54 @@ fn build_key_items_section(
 /// - 创作资料道单独成段，置于定稿章节道之前；
 /// - 严格执行 StorySecret 视角隔离与远期线索意图剥离；
 /// - 不可变起草合同始终由系统锁定，自定义指导只能追加不能破坏作品绑定边界。
+/// 构造当前章节的知识库检索种子词（供同步词法与异步混合语义 RAG 共用）。
+pub fn build_knowledge_query_seed(book: &Value, chapter_number: i64) -> String {
+    let setup = book.get("setup");
+    let bp = book
+        .get("blueprints")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|b| b.get("chapterNumber").and_then(|n| n.as_i64()) == Some(chapter_number))
+        });
+    format!(
+        "{} {} {} {} {} {}",
+        str_field(Some(book), "title"),
+        str_field(setup, "logline"),
+        bp.and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or(""),
+        bp.and_then(|b| b.get("goal")).and_then(|v| v.as_str()).unwrap_or(""),
+        bp.and_then(|b| b.get("conflict")).and_then(|v| v.as_str()).unwrap_or(""),
+        bp.and_then(|b| b.get("turningPoint")).and_then(|v| v.as_str()).unwrap_or(""),
+    )
+    .trim()
+    .to_string()
+}
+
+#[allow(dead_code)]
 pub fn assemble_chapter_context_with_overrides(
     book: &Value,
     chapter_number: i64,
     author_note: &str,
     active_skills: &[String],
     overrides: &ChapterPromptOverrides<'_>,
+) -> AssembledContext {
+    assemble_chapter_context_with_hits(
+        book,
+        chapter_number,
+        author_note,
+        active_skills,
+        overrides,
+        None,
+    )
+}
+
+pub fn assemble_chapter_context_with_hits(
+    book: &Value,
+    chapter_number: i64,
+    author_note: &str,
+    active_skills: &[String],
+    overrides: &ChapterPromptOverrides<'_>,
+    precomputed_hits: Option<LaneSearchResult>,
 ) -> AssembledContext {
     let setup = book.get("setup");
     let writing_lang = setup
@@ -956,20 +1119,30 @@ pub fn assemble_chapter_context_with_overrides(
         .unwrap_or("");
     let must_appear = extract_must_appear_markers(must_appear_raw, chapter_number);
 
-    // 6. 分道知识库检索
-    let docs: Vec<KnowledgeDocInput> = book
-        .get("knowledge")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let query_seed = format!(
-        "{} {} {} {} {}",
-        str_field(Some(book), "title"),
-        str_field(setup, "logline"),
-        bp.and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or(""),
-        bp.and_then(|b| b.get("goal")).and_then(|v| v.as_str()).unwrap_or(""),
-        bp.and_then(|b| b.get("conflict")).and_then(|v| v.as_str()).unwrap_or(""),
-    );
-    let hits = search_knowledge_lanes(&docs, &query_seed, chapter_number, true);
+    // 6. 分道知识库检索（优先使用异步混合语义 RAG 预检结果，否则走本地词法检索）
+    let hits = match precomputed_hits {
+        Some(h) => h,
+        None => {
+            let docs: Vec<KnowledgeDocInput> = book
+                .get("knowledge")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let query_seed = build_knowledge_query_seed(book, chapter_number);
+            search_knowledge_lanes(&docs, &query_seed, chapter_number, true)
+        }
+    };
+    let retrieval_tag_zh = match hits.retrieval_mode.as_str() {
+        "hybrid+rerank" => "混合语义+重排",
+        "hybrid" => "混合语义检索",
+        "lexical+rerank" => "全文+重排",
+        _ => "本地全文检索",
+    };
+    let retrieval_tag_en = match hits.retrieval_mode.as_str() {
+        "hybrid+rerank" => "Hybrid + Rerank",
+        "hybrid" => "Hybrid RAG",
+        "lexical+rerank" => "Lexical + Rerank",
+        _ => "Local Lexical",
+    };
 
     let author_section = if !hits.author_material.is_empty() {
         let heading = if is_en {
@@ -1012,7 +1185,10 @@ pub fn assemble_chapter_context_with_overrides(
         String::new()
     };
 
-    // 7. 表达约束、长期叮嘱、不可逆事实账本、关键器物、章节蓝图与前章衔接
+    // 7. 表达约束、长期叮嘱、设定百科（LLM Wiki）、不可逆事实账本、关键器物、章节蓝图与前章衔接
+    let query_seed_for_wiki = build_knowledge_query_seed(book, chapter_number);
+    let (wiki_index_section, wiki_expanded_section, wiki_total_count, wiki_expanded_count) =
+        build_wiki_sections(book, chapter_number, &query_seed_for_wiki, is_en);
     let anti_ai_section = build_anti_ai_section(book, is_en);
     let steering_section = build_steering_directives_section(book, is_en);
     let fact_ledger_section = build_fact_ledger_section(book, chapter_number, is_en);
@@ -1074,6 +1250,9 @@ pub fn assemble_chapter_context_with_overrides(
     if !steering_section.is_empty() {
         user_parts.push(steering_section.clone());
     }
+    if !wiki_index_section.is_empty() {
+        user_parts.push(wiki_index_section.clone());
+    }
     if !active_skills.is_empty() {
         user_parts.push(format!(
             "{}\n{}",
@@ -1093,6 +1272,9 @@ pub fn assemble_chapter_context_with_overrides(
     }
     if !key_items_section.is_empty() {
         user_parts.push(key_items_section.clone());
+    }
+    if !wiki_expanded_section.is_empty() {
+        user_parts.push(wiki_expanded_section.clone());
     }
     if !author_section.is_empty() {
         user_parts.push(author_section.clone());
@@ -1174,7 +1356,7 @@ pub fn assemble_chapter_context_with_overrides(
         tags.join(" + ")
     };
 
-    let diagnostics = vec![
+    let mut diagnostics = vec![
         ContextDiagnosticItem {
             label: if is_en {
                 "Book Canon & Blueprint".into()
@@ -1209,9 +1391,17 @@ pub fn assemble_chapter_context_with_overrides(
                 "创作资料道（单独成段）".into()
             },
             detail: if is_en {
-                format!("{} chunks", hits.author_material.len())
+                format!("{} chunks · {}", hits.author_material.len(), retrieval_tag_en)
+            } else if hits.total_candidate_chunks > 0 {
+                format!(
+                    "命中 {} 段 · {}（缓存 {}/{}）",
+                    hits.author_material.len(),
+                    retrieval_tag_zh,
+                    hits.cached_chunks + hits.newly_embedded_chunks,
+                    hits.total_candidate_chunks
+                )
             } else {
-                format!("命中 {} 段资料", hits.author_material.len())
+                format!("命中 {} 段 · {}", hits.author_material.len(), retrieval_tag_zh)
             },
             tokens_estimate: estimate_tokens(&author_section),
             lane: "author-material",
@@ -1279,8 +1469,32 @@ pub fn assemble_chapter_context_with_overrides(
             lane: "core",
         },
     ];
+    if wiki_total_count > 0 {
+        diagnostics.push(ContextDiagnosticItem {
+            label: if is_en {
+                "Lore Wiki (LLM Wiki)".into()
+            } else {
+                "设定百科（LLM Wiki）".into()
+            },
+            detail: if is_en {
+                format!("index {wiki_total_count} · expanded {wiki_expanded_count}")
+            } else {
+                format!("总目录 {wiki_total_count} 条 · 本章展开 {wiki_expanded_count} 条")
+            },
+            tokens_estimate: estimate_tokens(&wiki_index_section)
+                + estimate_tokens(&wiki_expanded_section),
+            lane: "author-material",
+        });
+    }
 
     let mut summary_parts: Vec<String> = Vec::new();
+    if wiki_total_count > 0 {
+        summary_parts.push(if is_en {
+            format!("Lore Wiki ({wiki_total_count} indexed, {wiki_expanded_count} opened)")
+        } else {
+            format!("设定百科 {wiki_total_count} 条（展开 {wiki_expanded_count} 条）")
+        });
+    }
     if char_count > 0 {
         summary_parts.push(if is_en {
             format!("{char_count} characters")
@@ -1290,9 +1504,9 @@ pub fn assemble_chapter_context_with_overrides(
     }
     if !hits.author_material.is_empty() {
         summary_parts.push(if is_en {
-            format!("{} material chunks", hits.author_material.len())
+            format!("{} material chunks ({})", hits.author_material.len(), retrieval_tag_en)
         } else {
-            format!("{} 段创作资料", hits.author_material.len())
+            format!("{} 段创作资料（{}）", hits.author_material.len(), retrieval_tag_zh)
         });
     }
     if !hits.finalized_chapter.is_empty() {
@@ -1493,5 +1707,71 @@ mod tests {
         assert!(!user_text.contains("FUTURE_SPOILER"));
         assert!(!user_text.contains("REF_NOISE"));
         assert!(user_text.contains("brass key wax"));
+    }
+
+    #[test]
+    fn wiki_index_and_expanded_pages_respect_confirmation_and_spoiler_guard() {
+        let book = json!({
+            "title": "雾城钟声",
+            "setup": { "writingLanguage": "zh" },
+            "architecture": {},
+            "characters": [],
+            "storySecrets": [],
+            "threads": [],
+            "blueprints": [
+                {
+                    "chapterNumber": 3,
+                    "title": "钟楼密议",
+                    "goal": "核查潮汐公会的旧钟律",
+                    "conflict": "长老封锁塔门"
+                }
+            ],
+            "chapters": [],
+            "knowledge": [],
+            "wiki": {
+                "entries": [
+                    {
+                        "id": "w1",
+                        "title": "潮汐公会",
+                        "category": "faction",
+                        "summary": "掌控港口钟楼与潮汐表的隐秘行会",
+                        "content": "潮汐公会每逢大潮敲响十三声雾钟。",
+                        "confirmed": true
+                    },
+                    {
+                        "id": "w2",
+                        "title": "未来真相词条",
+                        "category": "history",
+                        "summary": "第10章才揭晓的幕后黑手",
+                        "content": "WIKI_FUTURE_SPOILER",
+                        "asOfChapter": 10,
+                        "confirmed": true
+                    },
+                    {
+                        "id": "w3",
+                        "title": "未确认草稿词条",
+                        "category": "concept",
+                        "summary": "AI刚提炼尚未确认",
+                        "content": "WIKI_UNCONFIRMED_NOISE",
+                        "confirmed": false
+                    }
+                ]
+            }
+        });
+
+        let assembled = assemble_chapter_context_with_overrides(
+            &book,
+            3,
+            "",
+            &[],
+            &ChapterPromptOverrides::default(),
+        );
+        let user_text = &assembled.messages[1].content;
+        assert!(user_text.contains("设定百科总目录"));
+        assert!(user_text.contains("潮汐公会"));
+        assert!(user_text.contains("本章相关设定百科全文"));
+        assert!(user_text.contains("每逢大潮敲响十三声雾钟"));
+        assert!(!user_text.contains("WIKI_FUTURE_SPOILER"));
+        assert!(!user_text.contains("WIKI_UNCONFIRMED_NOISE"));
     }
 }

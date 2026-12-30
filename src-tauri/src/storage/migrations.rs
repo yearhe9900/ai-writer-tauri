@@ -1,7 +1,7 @@
 use crate::error::AppResult;
 use rusqlite::Connection;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 3;
+pub const LATEST_SCHEMA_VERSION: i32 = 5;
 
 /// 幂等 SQLite Schema 迁移器（基于 PRAGMA user_version）。
 /// 单一本地事实源，开启 WAL 与外键约束。
@@ -19,6 +19,12 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     }
     if current < 3 {
         apply_v3(conn)?;
+    }
+    if current < 4 {
+        apply_v4(conn)?;
+    }
+    if current < 5 {
+        apply_v5(conn)?;
     }
     if current < LATEST_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
@@ -47,6 +53,35 @@ fn apply_v3(conn: &Connection) -> AppResult<()> {
     }
     if !cols.iter().any(|c| c == "key_items_json") {
         conn.execute("ALTER TABLE project_meta ADD COLUMN key_items_json TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn apply_v4(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
+            content_hash TEXT NOT NULL,
+            model_key TEXT NOT NULL,
+            dims INTEGER NOT NULL,
+            vector_blob BLOB NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (content_hash, model_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_model
+            ON chunk_embeddings(model_key);
+        "#,
+    )?;
+    Ok(())
+}
+
+fn apply_v5(conn: &Connection) -> AppResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(project_meta)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "wiki_json") {
+        conn.execute("ALTER TABLE project_meta ADD COLUMN wiki_json TEXT", [])?;
     }
     Ok(())
 }

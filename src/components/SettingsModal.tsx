@@ -22,11 +22,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import {
+  DetectedLocalCli,
   LlmProtocol,
   ModelConfig,
   ModelRouting,
@@ -58,6 +60,7 @@ const PROTOCOL_LABELS: Record<LlmProtocol, string> = {
   anthropic: 'Anthropic',
   gemini: 'Gemini',
   ollama: 'Ollama',
+  'local-cli': '本地 CLI',
 };
 
 const PRESET_MAP: Record<
@@ -71,10 +74,17 @@ const PRESET_MAP: Record<
   openai: { label: 'OpenAI', protocol: 'openai-compatible', baseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4.1-mini', window: 128000, local: false },
   xai: { label: 'xAI (Grok)', protocol: 'openai-compatible', baseUrl: 'https://api.x.ai/v1', defaultModel: 'grok-3-mini', window: 131072, local: false },
   gemini: { label: 'Google Gemini', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com', defaultModel: 'gemini-2.5-flash', window: 1000000, local: false },
-  'opencode-go': { label: 'OpenCode Go', protocol: 'openai-compatible', baseUrl: 'https://opencode.ai/inference/go/openai/v1', defaultModel: 'deepseek-v3', window: 64000, local: false },
+  'opencode-go': { label: 'OpenCode Go (API)', protocol: 'openai-compatible', baseUrl: 'https://opencode.ai/inference/go/openai/v1', defaultModel: 'deepseek-v3', window: 64000, local: false },
+  'antigravity-cli': { label: 'Antigravity CLI (agy)', protocol: 'local-cli', baseUrl: 'agy', defaultModel: 'gemini-4-neon-medium', window: 1000000, local: true },
+  'opencode-cli': { label: 'OpenCode CLI（本机）', protocol: 'local-cli', baseUrl: 'opencode', defaultModel: 'opencode-go/deepseek-v4.1-flash', window: 128000, local: true },
+  'mimocode-cli': { label: 'MiMoCode CLI（本机）', protocol: 'local-cli', baseUrl: 'mimo', defaultModel: 'xiaomi/mimo-v2.6-flash', window: 256000, local: true },
+  'claude-cli': { label: 'Claude Code CLI（本机）', protocol: 'local-cli', baseUrl: 'claude', defaultModel: 'sonnet', window: 200000, local: true },
+  'codex-cli': { label: 'Codex CLI（本机）', protocol: 'local-cli', baseUrl: 'codex', defaultModel: 'gpt-5-codex', window: 128000, local: true },
+  'gemini-cli': { label: 'Gemini CLI（本机）', protocol: 'local-cli', baseUrl: 'gemini', defaultModel: 'gemini-2.5-flash', window: 1000000, local: true },
+  'custom-cli': { label: '自定义本地 CLI', protocol: 'local-cli', baseUrl: '', defaultModel: '', window: 64000, local: true },
   ollama: { label: 'Ollama (本地)', protocol: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', defaultModel: 'qwen3:14b', window: 16384, local: true },
   lmstudio: { label: 'LM Studio (本地)', protocol: 'openai-compatible', baseUrl: 'http://127.0.0.1:1234/v1', defaultModel: 'local-model', window: 16384, local: true },
-  custom: { label: '自定义', protocol: 'openai-compatible', baseUrl: 'https://example.com/v1', defaultModel: 'custom-model', window: 32768, local: false },
+  custom: { label: '自定义 (HTTP API)', protocol: 'openai-compatible', baseUrl: 'https://example.com/v1', defaultModel: 'custom-model', window: 32768, local: false },
 };
 
 const ROUTING_LABELS: Array<{ key: keyof ModelRouting; label: string; desc: string }> = [
@@ -131,6 +141,12 @@ export function SettingsModal() {
   const [hasModelKeys, setHasModelKeys] = useState<Record<string, boolean>>({});
   const [editingKeyModelId, setEditingKeyModelId] = useState<string | null>(null);
   const [editingKeyValue, setEditingKeyValue] = useState('');
+  const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [editingModelCode, setEditingModelCode] = useState('');
+  const [editingFetchedModels, setEditingFetchedModels] = useState<string[]>([]);
+  const [fetchingEditModels, setFetchingEditModels] = useState(false);
+  const [detectedClis, setDetectedClis] = useState<DetectedLocalCli[]>([]);
+  const [scanningClis, setScanningClis] = useState(false);
   const archiveInputRef = useRef<HTMLInputElement>(null);
 
   const [preset, setPreset] = useState<ModelConfig['providerPreset']>('siliconflow');
@@ -182,6 +198,30 @@ export function SettingsModal() {
       setHasModelKeys(next);
     });
   }, [settingsOpen, isDesktop, settings.models]);
+
+  const scanLocalClis = async () => {
+    if (!isDesktop) return;
+    setScanningClis(true);
+    try {
+      const list = await backendClient.discoverLocalClis();
+      setDetectedClis(
+        list.map((c) => ({
+          ...c,
+          preset: (c.preset in PRESET_MAP ? c.preset : 'custom-cli') as ModelConfig['providerPreset'],
+        })),
+      );
+    } catch {
+      setDetectedClis([]);
+    } finally {
+      setScanningClis(false);
+    }
+  };
+
+  useEffect(() => {
+    if (settingsOpen && tab === 'models' && isDesktop) {
+      void scanLocalClis();
+    }
+  }, [settingsOpen, tab, isDesktop]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -698,9 +738,15 @@ export function SettingsModal() {
                 </div>
               )}
 
-              {settings.models.map((m) => (
-                <div key={m.id} className="card stack" style={{ padding: 12, gap: 6 }}>
-                  <div className="row-between" style={{ flexWrap: 'wrap' }}>
+              {settings.models.map((m) => {
+                const isEnabled = m.enabled !== false;
+                return (
+                <div
+                  key={m.id}
+                  className={`card stack ${isEnabled ? '' : 'model-card-disabled'}`}
+                  style={{ padding: 12, gap: 6 }}
+                >
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
                     <div className="row" style={{ flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 13 }}>{m.name}</strong>
                       <span className="badge badge-neutral">
@@ -721,9 +767,45 @@ export function SettingsModal() {
                           </span>
                         )
                       )}
-                      {settings.defaultModelId === m.id && <span className="badge badge-accent">默认</span>}
+                      {!isEnabled && <span className="badge badge-neutral">已禁用</span>}
+                      {isEnabled && settings.defaultModelId === m.id && (
+                        <span className="badge badge-accent">默认</span>
+                      )}
                     </div>
                     <div className="row">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isEnabled}
+                        aria-label={isEnabled ? `禁用 ${m.name}` : `启用 ${m.name}`}
+                        title={isEnabled ? '点击禁用此模型（不会出现在 AI 助手与路由选项中）' : '点击启用此模型'}
+                        className={`ink-switch ${isEnabled ? 'is-on' : ''}`}
+                        onClick={() => {
+                          const nextEnabled = !isEnabled;
+                          upsertModel({ ...m, enabled: nextEnabled });
+                          pushToast(
+                            nextEnabled ? `已启用「${m.name}」` : `已禁用「${m.name}」`,
+                            'info',
+                          );
+                        }}
+                      >
+                        <span className="ink-switch-thumb" />
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => {
+                          if (editingModelId === m.id) {
+                            setEditingModelId(null);
+                            setEditingFetchedModels([]);
+                          } else {
+                            setEditingModelId(m.id);
+                            setEditingModelCode(m.modelName);
+                            setEditingFetchedModels([]);
+                          }
+                        }}
+                      >
+                        改模型
+                      </button>
                       {isDesktop && !m.isLocal && (
                         <button
                           className="btn btn-sm"
@@ -807,7 +889,7 @@ export function SettingsModal() {
                       >
                         {testingId === m.id ? '检测中…' : '测速'}
                       </button>
-                      {settings.defaultModelId !== m.id && (
+                      {isEnabled && settings.defaultModelId !== m.id && (
                         <button className="btn btn-sm" onClick={() => setDefaultModel(m.id)}>设为默认</button>
                       )}
                       <button
@@ -823,6 +905,84 @@ export function SettingsModal() {
                       </button>
                     </div>
                   </div>
+                  {editingModelId === m.id && (
+                    <div className="stack" style={{ gap: 6, marginTop: 4 }}>
+                      <div className="row" style={{ gap: 6 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1, minWidth: 0 }}
+                          placeholder="输入模型标识（如 opencode-go/mimo-v2.6-flash）"
+                          value={editingModelCode}
+                          onChange={(e) => setEditingModelCode(e.target.value)}
+                        />
+                        {isDesktop && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={fetchingEditModels}
+                            onClick={async () => {
+                              setFetchingEditModels(true);
+                              try {
+                                const list = await backendClient.fetchLlmModels(
+                                  {
+                                    id: m.id,
+                                    name: m.name,
+                                    protocol: m.protocol,
+                                    baseUrl: m.baseUrl,
+                                    modelName: editingModelCode.trim() || m.modelName,
+                                    contextWindow: m.contextWindow,
+                                    isLocal: m.isLocal,
+                                  },
+                                  settings.proxy,
+                                );
+                                if (list && list.length > 0) {
+                                  setEditingFetchedModels(list);
+                                  pushToast(`已拉取 ${list.length} 个可用模型`, 'success');
+                                } else {
+                                  pushToast('未返回可选模型列表，请手动输入模型名', 'info');
+                                }
+                              } catch (err) {
+                                const { code, detail } = extractBackendError(err);
+                                pushToast(detail ? `${tErr(code)}：${detail}` : tErr(code), 'warn');
+                              } finally {
+                                setFetchingEditModels(false);
+                              }
+                            }}
+                          >
+                            <RefreshCw size={12} />
+                            {fetchingEditModels ? '拉取中…' : '拉取'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={!editingModelCode.trim()}
+                          onClick={() => {
+                            upsertModel({
+                              ...m,
+                              modelName: editingModelCode.trim(),
+                              lastCheckStatus: undefined,
+                              lastCheckMessage: undefined,
+                            });
+                            setEditingModelId(null);
+                            setEditingFetchedModels([]);
+                            pushToast(`已更新「${m.name}」的模型标识`, 'success');
+                          }}
+                        >
+                          保存
+                        </button>
+                      </div>
+                      {editingFetchedModels.length > 0 && (
+                        <CustomSelect
+                          value={editingFetchedModels.includes(editingModelCode) ? editingModelCode : ''}
+                          placeholder="从拉取结果快速点选…"
+                          onChange={(val) => setEditingModelCode(val)}
+                          options={editingFetchedModels.map((id) => ({ value: id, label: id }))}
+                          ariaLabel="选择拉取到的模型"
+                        />
+                      )}
+                    </div>
+                  )}
                   {isDesktop && editingKeyModelId === m.id && (
                     <div className="row" style={{ marginTop: 4 }}>
                       <input
@@ -862,7 +1022,8 @@ export function SettingsModal() {
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
 
               <div className="card stack" style={{ padding: 14, background: 'var(--bg-elevated)' }}>
                 <strong style={{ fontSize: 13 }}>添加模型预设</strong>
@@ -872,7 +1033,8 @@ export function SettingsModal() {
                     onChange={(v) => {
                       const k = v as ModelConfig['providerPreset'];
                       setPreset(k);
-                      setNewBaseUrl(PRESET_MAP[k].baseUrl);
+                      const matchedCli = detectedClis.find((c) => c.preset === k);
+                      setNewBaseUrl(matchedCli ? matchedCli.binaryPath : PRESET_MAP[k].baseUrl);
                       setNewModelCode(PRESET_MAP[k].defaultModel);
                       setNewWindow(PRESET_MAP[k].window);
                       setFetchedModels([]);
@@ -885,9 +1047,27 @@ export function SettingsModal() {
                   <input className="input" placeholder="显示名称" value={newModelName} onChange={(e) => setNewModelName(e.target.value)} />
                 </div>
                 <div className="grid-2">
-                  <input className="input" placeholder="Base URL" value={newBaseUrl} onChange={(e) => setNewBaseUrl(e.target.value)} />
+                  <input
+                    className="input"
+                    placeholder={
+                      PRESET_MAP[preset].protocol === 'local-cli'
+                        ? 'CLI 命令或可执行路径（如 opencode / mimo）'
+                        : 'Base URL'
+                    }
+                    value={newBaseUrl}
+                    onChange={(e) => setNewBaseUrl(e.target.value)}
+                  />
                   <div className="row">
-                    <input className="input" placeholder="模型 ID" value={newModelCode} onChange={(e) => setNewModelCode(e.target.value)} />
+                    <input
+                      className="input"
+                      placeholder={
+                        PRESET_MAP[preset].protocol === 'local-cli'
+                          ? '模型标识（点拉取或留空跟随默认）'
+                          : '模型 ID'
+                      }
+                      value={newModelCode}
+                      onChange={(e) => setNewModelCode(e.target.value)}
+                    />
                     <button
                       className="btn btn-sm"
                       onClick={async () => {
@@ -961,14 +1141,21 @@ export function SettingsModal() {
                     ))}
                   </div>
                 )}
-                {!PRESET_MAP[preset].local && isDesktop && (
-                  <input
-                    className="input"
-                    type="password"
-                    placeholder="API Key（可选，添加时直接本地加密保存）"
-                    value={newApiKey}
-                    onChange={(e) => setNewApiKey(e.target.value)}
-                  />
+                {PRESET_MAP[preset].protocol === 'local-cli' ? (
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    本地 CLI 直接复用本机命令行已登录凭据，无需填写 API Key；调用时会在独立空目录执行，不触碰你的项目文件。
+                  </div>
+                ) : (
+                  !PRESET_MAP[preset].local &&
+                  isDesktop && (
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder="API Key（可选，添加时直接本地加密保存）"
+                      value={newApiKey}
+                      onChange={(e) => setNewApiKey(e.target.value)}
+                    />
+                  )
                 )}
                 <div className="row">
                   <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>上下文窗口：</span>
@@ -996,7 +1183,11 @@ export function SettingsModal() {
                       }
                       upsertModel({
                         id: modelId,
-                        name: newModelName.trim() || `${info.label} · ${newModelCode}`,
+                        name:
+                          newModelName.trim() ||
+                          (newModelCode.trim()
+                            ? `${info.label} · ${newModelCode.trim()}`
+                            : info.label),
                         providerPreset: preset,
                         protocol: info.protocol,
                         baseUrl: newBaseUrl.trim(),
@@ -1024,6 +1215,134 @@ export function SettingsModal() {
                   </button>
                 </div>
               </div>
+
+              {isDesktop && (
+                <div className="card stack" style={{ padding: 14, gap: 10 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <div className="row" style={{ gap: 7 }}>
+                      <Terminal size={14} style={{ color: 'var(--accent)' }} />
+                      <strong style={{ fontSize: 13 }}>本机 AI CLI 工具（免配 API Key）</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={scanningClis}
+                      onClick={() => void scanLocalClis()}
+                    >
+                      <RefreshCw size={12} />
+                      {scanningClis ? '扫描中…' : '重新扫描'}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    自动检测本机已安装的 Antigravity CLI（agy）、OpenCode CLI、MiMoCode CLI、Claude Code、Codex 与 Gemini CLI，直接复用本机命令行已登录额度。
+                  </div>
+                  {detectedClis.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      {scanningClis
+                        ? '正在扫描本机常用命令行目录…'
+                        : '暂未检测到常用 AI CLI；也可在上方预设中选择「自定义本地 CLI」手动填写路径。'}
+                    </div>
+                  ) : (
+                    <div className="stack" style={{ gap: 8 }}>
+                      {detectedClis.map((cli) => (
+                        <div
+                          key={cli.id}
+                          className="row-between"
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            background: 'var(--bg-elevated)',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div className="stack" style={{ gap: 2, minWidth: 0 }}>
+                            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                              <strong style={{ fontSize: 13 }}>{cli.name}</strong>
+                              {cli.version && (
+                                <span className="badge badge-sage">{cli.version}</span>
+                              )}
+                            </div>
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: 'var(--text-muted)',
+                                fontFamily: 'var(--font-mono)',
+                                wordBreak: 'break-all',
+                              }}
+                            >
+                              {cli.binaryPath}
+                            </span>
+                          </div>
+                          <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={async () => {
+                                setPreset(cli.preset);
+                                setNewModelName(cli.name);
+                                setNewBaseUrl(cli.binaryPath);
+                                setNewModelCode(cli.defaultModel);
+                                setNewWindow(PRESET_MAP[cli.preset].window);
+                                setFetchedModels([]);
+                                try {
+                                  const list = await backendClient.fetchLlmModels(
+                                    {
+                                      id: '__cli_fetch__',
+                                      name: cli.name,
+                                      protocol: 'local-cli',
+                                      baseUrl: cli.binaryPath,
+                                      modelName: cli.defaultModel,
+                                      contextWindow: PRESET_MAP[cli.preset].window,
+                                      isLocal: true,
+                                    },
+                                    settings.proxy,
+                                  );
+                                  if (list && list.length > 0) {
+                                    setFetchedModels(list);
+                                    setNewModelCode(list[0]);
+                                    pushToast(`已从 ${cli.name} 读取 ${list.length} 个可用模型，请在上方点选添加`, 'success');
+                                  } else {
+                                    pushToast(`已填入 ${cli.name}，请在上方确认并点击「添加模型」`, 'info');
+                                  }
+                                } catch (err) {
+                                  const { code, detail } = extractBackendError(err);
+                                  pushToast(detail ? `${tErr(code)}：${detail}` : tErr(code), 'warn');
+                                }
+                              }}
+                            >
+                              读取模型列表
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                upsertModel({
+                                  id: uid('model'),
+                                  name: cli.name,
+                                  providerPreset: cli.preset,
+                                  protocol: 'local-cli',
+                                  baseUrl: cli.binaryPath,
+                                  modelName: cli.defaultModel,
+                                  apiKeyMasked: '无需密钥',
+                                  contextWindow: PRESET_MAP[cli.preset].window,
+                                  contextWindowSource: 'builtin',
+                                  isDefault: settings.models.length === 0,
+                                  isLocal: true,
+                                });
+                                pushToast(`已一键接入 ${cli.name}`, 'success');
+                              }}
+                            >
+                              <Plus size={12} />
+                              一键添加
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 
@@ -1057,10 +1376,12 @@ export function SettingsModal() {
                             ? '不使用（纯本地全文）'
                             : '跟随默认模型',
                       },
-                      ...settings.models.map((m) => ({
-                        value: m.id,
-                        label: `${m.name}（${m.modelName}）`,
-                      })),
+                      ...settings.models
+                        .filter((m) => m.enabled !== false)
+                        .map((m) => ({
+                          value: m.id,
+                          label: `${m.name}（${m.modelName}）`,
+                        })),
                     ]}
                   />
                 </div>
@@ -1379,7 +1700,7 @@ export function SettingsModal() {
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <strong className="about-brand-name">砚台 · Inkwell Studio</strong>
                       <span className="badge badge-accent">
-                        v{nativeAppInfo?.version ?? '0.4.0'}
+                        v{nativeAppInfo?.version ?? '0.4.1'}
                       </span>
                       <span className="badge badge-sage">GPL-3.0</span>
                     </div>

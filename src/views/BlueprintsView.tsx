@@ -60,7 +60,9 @@ export function BlueprintsView({ book }: Props) {
     <div className="split-list-detail">
       <div className="list-pane">
         <div className="list-pane-header">
-          <strong style={{ fontSize: 13 }}>章节蓝图 ({book.blueprints.length})</strong>
+          <strong style={{ fontSize: 13 }}>
+            章节蓝图{book.blueprints.length > 0 ? ` (${book.blueprints.length})` : ''}
+          </strong>
           <button
             className="btn btn-sm btn-primary"
             onClick={() => {
@@ -96,16 +98,34 @@ export function BlueprintsView({ book }: Props) {
                   )}
                 </div>
                 <div className="list-row-meta">
-                  <span>
-                    {chapter?.status === 'finalized'
-                      ? '已定稿'
-                      : chapter?.status === 'reopened'
-                        ? '重开稿'
-                        : chapter?.status === 'draft'
-                          ? '草稿中'
-                          : '待起草'}
-                  </span>
-                  <span>{bp.characterIds.length} 人出场</span>
+                  {(() => {
+                    const statusLabel =
+                      chapter?.status === 'finalized'
+                        ? '已定稿'
+                        : chapter?.status === 'reopened'
+                          ? '重开稿'
+                          : chapter?.status === 'draft'
+                            ? '草稿中'
+                            : '待起草';
+                    const summaryLine = bp.goal.trim() || bp.conflict.trim();
+                    return summaryLine ? (
+                      <>
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            minWidth: 0,
+                          }}
+                        >
+                          {summaryLine}
+                        </span>
+                        <span style={{ flexShrink: 0 }}>{statusLabel}</span>
+                      </>
+                    ) : (
+                      <span>{statusLabel}</span>
+                    );
+                  })()}
                 </div>
               </button>
             );
@@ -271,11 +291,13 @@ export function BlueprintsView({ book }: Props) {
                     <CustomSelect
                       value={modelId}
                       onChange={setModelId}
-                      placeholder="请先在设置中添加模型"
-                      options={settings.models.map((m) => ({
-                        value: m.id,
-                        label: `${m.name}（窗口 ${m.contextWindow.toLocaleString()}）`,
-                      }))}
+                      placeholder="请先在设置中启用模型"
+                      options={settings.models
+                        .filter((m) => m.enabled !== false)
+                        .map((m) => ({
+                          value: m.id,
+                          label: `${m.name}（窗口 ${m.contextWindow.toLocaleString()}）`,
+                        }))}
                     />
                   </div>
                   <div style={{ display: 'flex', alignItems: 'flex-end', paddingBottom: 6 }}>

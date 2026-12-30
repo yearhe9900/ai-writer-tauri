@@ -322,7 +322,8 @@ export function SetupView({ book }: Props) {
               {secretsExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
               <Lock size={14} style={{ color: 'var(--accent)' }} />
               <strong style={{ fontSize: 14 }}>
-                故事秘密与视角信息差隔离（{book.storySecrets.length} 条）
+                故事秘密与视角信息差隔离
+                {book.storySecrets.length > 0 ? `（${book.storySecrets.length} 条）` : ''}
               </strong>
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -333,7 +334,7 @@ export function SetupView({ book }: Props) {
           {secretsExpanded && (
             <div className="stack" style={{ marginTop: 14, gap: 12 }}>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                硬不变量：即使「计划揭晓章」或「读者已知章」已到，只要当前视角角色不在知情名单内，写作与蓝图检查均保持受保护状态。
+                保护规则：即使已到「计划揭晓章」或「读者已知章」，只要当前视角角色不在知情名单内，写稿与蓝图检查都会严格守住视角边界。
               </div>
 
               {book.storySecrets.map((sec) => (

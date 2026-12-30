@@ -34,6 +34,11 @@ pub struct SearchHit {
 pub struct LaneSearchResult {
     pub author_material: Vec<SearchHit>,
     pub finalized_chapter: Vec<SearchHit>,
+    pub retrieval_mode: String,
+    pub cached_chunks: usize,
+    pub newly_embedded_chunks: usize,
+    pub total_candidate_chunks: usize,
+    pub rerank_applied: bool,
 }
 
 /// 分道检索：创作资料道与定稿章节道独立配额，硬排除拆书参考书与未来章节定稿。
@@ -48,6 +53,11 @@ pub fn search_knowledge_lanes(
         return LaneSearchResult {
             author_material: Vec::new(),
             finalized_chapter: Vec::new(),
+            retrieval_mode: "lexical".into(),
+            cached_chunks: 0,
+            newly_embedded_chunks: 0,
+            total_candidate_chunks: 0,
+            rerank_applied: false,
         };
     }
 
@@ -109,6 +119,11 @@ pub fn search_knowledge_lanes(
     LaneSearchResult {
         author_material: author_hits,
         finalized_chapter: final_hits,
+        retrieval_mode: "lexical".into(),
+        cached_chunks: 0,
+        newly_embedded_chunks: 0,
+        total_candidate_chunks: 0,
+        rerank_applied: false,
     }
 }
 

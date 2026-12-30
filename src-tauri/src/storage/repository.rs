@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -59,6 +60,23 @@ pub fn sha256_hex(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+fn encode_f32_vec(vec: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vec.len() * 4);
+    for v in vec {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32_vec(blob: &[u8]) -> Vec<f32> {
+    if blob.len() % 4 != 0 {
+        return Vec::new();
+    }
+    blob.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 fn sanitize_book_id(book_id: &str) -> AppResult<&str> {
@@ -204,11 +222,15 @@ impl LibraryStore {
             .get("keyItems")
             .map(serde_json::to_string)
             .transpose()?;
+        let wiki_json = book
+            .get("wiki")
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute("DELETE FROM project_meta", [])?;
         tx.execute(
-            "INSERT INTO project_meta (id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO project_meta (id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json, wiki_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 title,
@@ -221,7 +243,8 @@ impl LibraryStore {
                 cover_cfg_json,
                 volumes_json,
                 fact_ledger_json,
-                key_items_json
+                key_items_json,
+                wiki_json
             ],
         )?;
 
@@ -449,8 +472,9 @@ impl LibraryStore {
             volumes_raw,
             fact_ledger_raw,
             key_items_raw,
+            wiki_raw,
         ) = conn.query_row(
-            "SELECT id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json FROM project_meta LIMIT 1",
+            "SELECT id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json, wiki_json FROM project_meta LIMIT 1",
             [],
             |row| {
                 Ok((
@@ -466,6 +490,7 @@ impl LibraryStore {
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
                 ))
             },
         )?;
@@ -512,6 +537,9 @@ impl LibraryStore {
         }
         if let Some(items) = key_items_raw {
             obj["keyItems"] = serde_json::from_str(&items)?;
+        }
+        if let Some(wiki) = wiki_raw {
+            obj["wiki"] = serde_json::from_str(&wiki)?;
         }
         match self.load_unsaved_copy_checked(book_id)? {
             (Some(unsaved), _) => {
@@ -652,6 +680,97 @@ impl LibraryStore {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    /// 批量读取指定模型下已持久化的文本片段向量（按 content_hash 索引）。
+    pub fn load_embeddings_batch(
+        &self,
+        book_id: &str,
+        model_key: &str,
+        hashes: &[String],
+    ) -> AppResult<HashMap<String, Vec<f32>>> {
+        let mut out = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.open_existing_conn(book_id)?;
+        let wanted: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        let mut stmt = conn.prepare(
+            "SELECT content_hash, vector_blob FROM chunk_embeddings WHERE model_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![model_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (hash, blob) = row?;
+            if wanted.contains(hash.as_str()) {
+                let vec = decode_f32_vec(&blob);
+                if !vec.is_empty() {
+                    out.insert(hash, vec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 批量写入文本片段向量至作品 SQLite 持久化缓存表（原子事务，自动覆盖旧值）。
+    pub fn upsert_embeddings_batch(
+        &self,
+        book_id: &str,
+        model_key: &str,
+        items: &[(String, Vec<f32>)],
+    ) -> AppResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.open_existing_conn(book_id)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut written = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO chunk_embeddings (content_hash, model_key, dims, vector_blob, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(content_hash, model_key) DO UPDATE SET
+                   dims = excluded.dims,
+                   vector_blob = excluded.vector_blob,
+                   updated_at = excluded.updated_at",
+            )?;
+            for (hash, vec) in items {
+                if vec.is_empty() {
+                    continue;
+                }
+                let blob = encode_f32_vec(vec);
+                stmt.execute(params![hash, model_key, vec.len() as i64, blob, &now])?;
+                written += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// 统计给定内容哈希集合在指定向量模型下已缓存的数量。
+    pub fn count_embeddings_for_hashes(
+        &self,
+        book_id: &str,
+        model_key: &str,
+        hashes: &[String],
+    ) -> AppResult<usize> {
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.open_existing_conn(book_id)?;
+        let wanted: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        let mut stmt =
+            conn.prepare("SELECT content_hash FROM chunk_embeddings WHERE model_key = ?1")?;
+        let rows = stmt.query_map(params![model_key], |row| row.get::<_, String>(0))?;
+        let mut hits = 0usize;
+        for row in rows {
+            if wanted.contains(row?.as_str()) {
+                hits += 1;
+            }
+        }
+        Ok(hits)
     }
 
     #[allow(dead_code)]
@@ -824,6 +943,55 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".bad"));
         assert!(bad_exists);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_embeddings_cache_persists_binary_vectors_and_isolates_by_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-emb-cache-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = LibraryStore::new(dir.clone()).unwrap();
+        let mut book = sample_book();
+        book["id"] = json!("book-emb-1");
+        store.save_book_full(&book).unwrap();
+
+        let h1 = sha256_hex("雾钟只在涨潮前鸣响");
+        let h2 = sha256_hex("铜铃编号规则");
+        let written = store
+            .upsert_embeddings_batch(
+                "book-emb-1",
+                "model-a",
+                &[
+                    (h1.clone(), vec![0.25, -0.5, 0.75]),
+                    (h2.clone(), vec![1.0, 0.0, 0.0]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(written, 2);
+
+        let loaded = store
+            .load_embeddings_batch("book-emb-1", "model-a", &[h1.clone(), h2.clone()])
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!((loaded[&h1][0] - 0.25).abs() < 1e-6);
+        assert!((loaded[&h1][1] + 0.5).abs() < 1e-6);
+
+        // Switching embedding model isolates vector space cleanly
+        assert_eq!(
+            store
+                .count_embeddings_for_hashes("book-emb-1", "model-a", &[h1.clone(), h2.clone()])
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .count_embeddings_for_hashes("book-emb-1", "model-b", &[h1.clone(), h2.clone()])
+                .unwrap(),
+            0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
