@@ -12,10 +12,16 @@ import {
   Copy,
   Expand,
   FileLock2,
+  GitCompareArrows,
   History,
+  Lock,
+  Maximize2,
   MessageSquare,
   MessageSquarePlus,
   MessageSquareQuote,
+  Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   PenLine,
@@ -41,13 +47,18 @@ import {
   readFromClipboard,
 } from '../components/ContextMenu';
 import { isTauriRuntime } from '../services/client';
-import { BookProject } from '../types/novel';
+import { BookProject, EditorWidthMode } from '../types/novel';
+import { buildParagraphDiff } from '../utils/diff';
+import { scanAntiAiSignals } from '../utils/antiAiRules';
+import { groupItemsByVolume } from '../utils/bookInsights';
 import { countChineseAndWords, formatShortDate } from '../utils/format';
 import { extractMustAppearMarkers } from '../utils/storySecrets';
 import { locateQuoteRelaxed } from '../utils/quoteAnchor';
 import {
+  CrossChapterMatch,
   applyContinuationInsert,
   extractFollowingStopAnchor,
+  findMatchesAcrossChapters,
   findNonOverlappingMatches,
   normalizeChineseParagraphIndent,
 } from '../utils/editorHelpers';
@@ -63,13 +74,53 @@ const STATUS_LABEL = {
   finalized: { text: '已定稿', cls: 'badge-sage' },
 } as const;
 
+const PANE_STORAGE_KEY = 'inkwell-pane-widths-v1';
+const DEFAULT_LIST_WIDTH = 224;
+const DEFAULT_INSPECTOR_WIDTH = 336;
+
+function clampWidth(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function loadSavedPaneWidths(): { list: number; inspector: number } {
+  try {
+    const raw = window.localStorage.getItem(PANE_STORAGE_KEY);
+    if (!raw) return { list: DEFAULT_LIST_WIDTH, inspector: DEFAULT_INSPECTOR_WIDTH };
+    const parsed = JSON.parse(raw) as { list?: number; inspector?: number };
+    return {
+      list:
+        typeof parsed.list === 'number' && Number.isFinite(parsed.list)
+          ? clampWidth(parsed.list, 180, 340)
+          : DEFAULT_LIST_WIDTH,
+      inspector:
+        typeof parsed.inspector === 'number' && Number.isFinite(parsed.inspector)
+          ? clampWidth(parsed.inspector, 280, 480)
+          : DEFAULT_INSPECTOR_WIDTH,
+    };
+  } catch {
+    return { list: DEFAULT_LIST_WIDTH, inspector: DEFAULT_INSPECTOR_WIDTH };
+  }
+}
+
+function savePaneWidths(widths: { list: number; inspector: number }) {
+  try {
+    window.localStorage.setItem(PANE_STORAGE_KEY, JSON.stringify(widths));
+  } catch {
+    // 忽略存储配额错误
+  }
+}
+
 export function ChaptersView({ book }: Props) {
   const {
     settings,
     activeChapterNumber,
+    focusMode,
+    toggleFocusMode,
+    updateSettings,
     setActiveChapterNumber,
     ensureChapter,
     updateChapterContent,
+    replaceAcrossChapters,
     updateChapterTitle,
     updateChapterBeatSheet,
     finalizeChapter,
@@ -126,6 +177,12 @@ export function ChaptersView({ book }: Props) {
       setInspectorOpen(true);
     }
   }, [assistantOpen, inspectorOpen]);
+  const [chapterListOpen, setChapterListOpen] = useState(true);
+  const [paneWidths, setPaneWidths] = useState<{ list: number; inspector: number }>(() =>
+    loadSavedPaneWidths(),
+  );
+  const [draggingPane, setDraggingPane] = useState<'list' | 'inspector' | null>(null);
+  const [collapsedVolumes, setCollapsedVolumes] = useState<Record<string, boolean>>({});
   const [inspectorTab, setInspectorTab] = useState<'review' | 'annotations' | 'versions'>('review');
   const [customReviseNote, setCustomReviseNote] = useState('');
   const [newReviewText, setNewReviewText] = useState('');
@@ -134,9 +191,12 @@ export function ChaptersView({ book }: Props) {
   const [prevChapterReviewsOpen, setPrevChapterReviewsOpen] = useState(false);
 
   const [findOpen, setFindOpen] = useState(false);
+  const [findScope, setFindScope] = useState<'chapter' | 'book'>('chapter');
   const [findQuery, setFindQuery] = useState('');
   const [replaceQuery, setReplaceQuery] = useState('');
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [activeBookMatchIdx, setActiveBookMatchIdx] = useState(0);
+  const [bookResultsOpen, setBookResultsOpen] = useState(true);
   const [unsavedPreviewOpen, setUnsavedPreviewOpen] = useState(false);
 
   const [selStart, setSelStart] = useState(0);
@@ -150,10 +210,13 @@ export function ChaptersView({ book }: Props) {
   const [finalizeConfirmOpen, setFinalizeConfirmOpen] = useState(false);
   const [simulatePostFail, setSimulatePostFail] = useState(false);
   const [previewVersionId, setPreviewVersionId] = useState<string | null>(null);
+  const [versionPreviewMode, setVersionPreviewMode] = useState<'content' | 'diff'>('content');
+  const [versionDiffOnlyChanged, setVersionDiffOnlyChanged] = useState(true);
 
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const tabFocusModeRef = useRef(false);
+  const pendingJumpSpanRef = useRef<{ chapterNumber: number; start: number; end: number } | null>(null);
 
   const chapter = useMemo(
     () =>
@@ -173,6 +236,52 @@ export function ChaptersView({ book }: Props) {
     [book.setup.mustAppearRules, chapter],
   );
 
+  const antiAiSignals = useMemo(
+    () => (chapter ? scanAntiAiSignals(chapter.content) : []),
+    [chapter?.content],
+  );
+  const antiAiTotalHits = useMemo(
+    () => antiAiSignals.reduce((sum, s) => sum + s.count, 0),
+    [antiAiSignals],
+  );
+
+  const startPaneResize = (which: 'list' | 'inspector', e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = which === 'list' ? paneWidths.list : paneWidths.inspector;
+    setDraggingPane(which);
+    let latest = { ...paneWidths };
+
+    const onMove = (ev: PointerEvent) => {
+      const delta = ev.clientX - startX;
+      if (which === 'list') {
+        latest = { ...latest, list: clampWidth(startWidth + delta, 180, 340) };
+      } else {
+        latest = { ...latest, inspector: clampWidth(startWidth - delta, 280, 480) };
+      }
+      setPaneWidths(latest);
+    };
+
+    const onUp = () => {
+      setDraggingPane(null);
+      savePaneWidths(latest);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const resetPaneWidth = (which: 'list' | 'inspector') => {
+    const next =
+      which === 'list'
+        ? { ...paneWidths, list: DEFAULT_LIST_WIDTH }
+        : { ...paneWidths, inspector: DEFAULT_INSPECTOR_WIDTH };
+    setPaneWidths(next);
+    savePaneWidths(next);
+  };
+
   const laterStateFindings = useMemo(() => {
     if (!chapter) return [];
     return book.blueprintSuggestions.filter(
@@ -185,8 +294,24 @@ export function ChaptersView({ book }: Props) {
     return findNonOverlappingMatches(chapter.content, findQuery);
   }, [chapter, findQuery]);
 
+  const bookSearch = useMemo(() => {
+    if (findScope !== 'book' || !findQuery) {
+      return {
+        matches: [] as CrossChapterMatch[],
+        matchedChapters: 0,
+        editableMatchCount: 0,
+        editableChapterCount: 0,
+        finalizedMatchCount: 0,
+        finalizedChapterCount: 0,
+      };
+    }
+    return findMatchesAcrossChapters(book.chapters, findQuery);
+  }, [book.chapters, findQuery, findScope]);
+
   const findMatches = findMatchSpans.length;
   const clampedMatchIdx = findMatches > 0 ? Math.min(activeMatchIdx, findMatches - 1) : 0;
+  const clampedBookMatchIdx =
+    bookSearch.matches.length > 0 ? Math.min(activeBookMatchIdx, bookSearch.matches.length - 1) : 0;
 
   const isDiffActive =
     pendingDiff !== null && chapter !== null && pendingDiff.chapterNumber === chapter.chapterNumber;
@@ -196,7 +321,28 @@ export function ChaptersView({ book }: Props) {
 
   useEffect(() => {
     setActiveMatchIdx(0);
-  }, [findQuery, chapter?.chapterNumber]);
+    setActiveBookMatchIdx(0);
+  }, [findQuery, findScope]);
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+  }, [chapter?.chapterNumber]);
+
+  useEffect(() => {
+    const pending = pendingJumpSpanRef.current;
+    if (!pending || !chapter || pending.chapterNumber !== chapter.chapterNumber) return;
+    pendingJumpSpanRef.current = null;
+    window.requestAnimationFrame(() => {
+      const el = editorRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(pending.start, pending.end);
+      setSelStart(pending.start);
+      setSelEnd(pending.end);
+      const ratio = pending.start / Math.max(1, chapter.content.length);
+      el.scrollTop = Math.max(0, el.scrollHeight * ratio - 120);
+    });
+  }, [chapter?.chapterNumber, chapter?.content]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -266,6 +412,63 @@ export function ChaptersView({ book }: Props) {
     setSelEnd(span.end);
     const ratio = span.start / Math.max(1, chapter.content.length);
     el.scrollTop = Math.max(0, el.scrollHeight * ratio - 120);
+  };
+
+  const jumpToBookMatch = (targetIndex: number) => {
+    if (!bookSearch.matches.length) return;
+    const wrapped =
+      ((targetIndex % bookSearch.matches.length) + bookSearch.matches.length) %
+      bookSearch.matches.length;
+    setActiveBookMatchIdx(wrapped);
+    const hit = bookSearch.matches[wrapped];
+    if (hit.chapterNumber === chapter.chapterNumber) {
+      const el = editorRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(hit.start, hit.end);
+      setSelStart(hit.start);
+      setSelEnd(hit.end);
+      const ratio = hit.start / Math.max(1, chapter.content.length);
+      el.scrollTop = Math.max(0, el.scrollHeight * ratio - 120);
+    } else {
+      pendingJumpSpanRef.current = {
+        chapterNumber: hit.chapterNumber,
+        start: hit.start,
+        end: hit.end,
+      };
+      setActiveChapterNumber(hit.chapterNumber);
+      setAnnInputOpen(false);
+      setCustomSelOpen(false);
+    }
+  };
+
+  const triggerBookReplaceAll = () => {
+    if (!findQuery || bookSearch.editableMatchCount === 0) return;
+    const skipNote =
+      bookSearch.finalizedMatchCount > 0
+        ? `另有 ${bookSearch.finalizedChapterCount} 个已定稿章节中的 ${bookSearch.finalizedMatchCount} 处将自动跳过保护。`
+        : '所有命中章节均处于可编辑状态。';
+    openConfirm({
+      title: '全书批量替换',
+      message: `将把 ${bookSearch.editableChapterCount} 个未定稿章节中的 ${bookSearch.editableMatchCount} 处「${findQuery}」替换为「${replaceQuery || '（空文本）'}」。${skipNote}`,
+      confirmText: '确认替换',
+      danger: !replaceQuery,
+      onConfirm: () => {
+        const res = replaceAcrossChapters(book.id, findQuery, replaceQuery);
+        if (res.totalReplaced > 0) {
+          const skipMsg =
+            res.skippedFinalizedMatches > 0
+              ? `（已跳过 ${res.skippedFinalizedChapters} 个已定稿章节中的 ${res.skippedFinalizedMatches} 处）`
+              : '';
+          pushToast(
+            `全书已替换 ${res.updatedChapterCount} 章共 ${res.totalReplaced} 处${skipMsg}`,
+            'success',
+          );
+        } else {
+          pushToast('没有可替换的未定稿命中项', 'warn');
+        }
+      },
+    });
   };
 
   const replaceCurrentMatch = () => {
@@ -730,10 +933,37 @@ export function ChaptersView({ book }: Props) {
   const selectedReviewCount = chapter.reviews.filter((r) => r.selected).length;
   const openAnnCount = chapter.annotations.filter((a) => a.status === 'open').length;
   const previewVersion = chapter.versions.find((v) => v.id === previewVersionId) ?? null;
+  const previewVersionDiff = previewVersion
+    ? buildParagraphDiff(previewVersion.content, chapter.content)
+    : [];
+  const previewVersionDiffStats = previewVersionDiff.reduce(
+    (acc, b) => {
+      acc[b.kind] += 1;
+      return acc;
+    },
+    { same: 0, changed: 0, added: 0, removed: 0 },
+  );
+  const editorWidthMode: EditorWidthMode = settings.editorWidth ?? 'standard';
+  const showListPane = !focusMode && chapterListOpen;
+  const showInspector = !focusMode && inspectorOpen;
+  const studioGridTemplate = focusMode
+    ? 'minmax(0, 1fr)'
+    : showListPane && showInspector
+      ? `${paneWidths.list}px 5px minmax(0, 1fr) 5px ${paneWidths.inspector}px`
+      : showListPane
+        ? `${paneWidths.list}px 5px minmax(0, 1fr)`
+        : showInspector
+          ? `minmax(0, 1fr) 5px ${paneWidths.inspector}px`
+          : 'minmax(0, 1fr)';
 
   return (
-    <div className={`chapter-studio ${inspectorOpen ? '' : 'no-inspector'}`}>
-      <div className="list-pane">
+    <div
+      className={`chapter-studio ${showListPane ? '' : 'no-list'} ${showInspector ? '' : 'no-inspector'} ${focusMode ? 'is-focus-mode' : ''}`}
+      style={{ gridTemplateColumns: studioGridTemplate }}
+    >
+      {showListPane && (
+        <>
+        <div className="list-pane">
         <div className="list-pane-header">
           <strong style={{ fontSize: 13 }}>章节（{book.chapters.length}）</strong>
           <button
@@ -750,39 +980,69 @@ export function ChaptersView({ book }: Props) {
         </div>
 
         <div className="list-pane-scroll">
-          {book.chapters.map((ch) => {
-            const st = STATUS_LABEL[ch.status];
-            return (
-              <button
-                key={ch.id}
-                className={`list-row ${ch.chapterNumber === chapter.chapterNumber ? 'active' : ''}`}
-                onContextMenu={(e) => handleChapterRowContextMenu(e, ch)}
-                onClick={() => {
-                  setActiveChapterNumber(ch.chapterNumber);
-                  setSelStart(0);
-                  setSelEnd(0);
-                  setAnnInputOpen(false);
-                }}
-              >
-                <div className="list-row-title">
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {ch.chapterNumber}. {ch.title}
-                  </span>
-                  <span className={`badge ${st.cls}`}>{st.text}</span>
+          {(() => {
+            const grouped = groupItemsByVolume(book.chapters, book.volumes);
+            const renderRow = (ch: BookProject['chapters'][number]) => {
+              const st = STATUS_LABEL[ch.status];
+              return (
+                <button
+                  key={ch.id}
+                  className={`list-row ${ch.chapterNumber === chapter.chapterNumber ? 'active' : ''}`}
+                  onContextMenu={(e) => handleChapterRowContextMenu(e, ch)}
+                  onClick={() => {
+                    setActiveChapterNumber(ch.chapterNumber);
+                    setSelStart(0);
+                    setSelEnd(0);
+                    setAnnInputOpen(false);
+                  }}
+                >
+                  <div className="list-row-title">
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {ch.chapterNumber}. {ch.title}
+                    </span>
+                    <span className={`badge ${st.cls}`}>{st.text}</span>
+                  </div>
+                  <div className="list-row-meta">
+                    <span>{countChineseAndWords(ch.content).toLocaleString()} 字</span>
+                    <span>
+                      {ch.reviews.filter((r) => !r.resolved).length > 0
+                        ? `${ch.reviews.filter((r) => !r.resolved).length} 条意见`
+                        : ch.versions.length > 0
+                          ? `${ch.versions.length} 版`
+                          : '—'}
+                    </span>
+                  </div>
+                </button>
+              );
+            };
+            if (!grouped) {
+              return book.chapters.map(renderRow);
+            }
+            return grouped.map((bucket) => {
+              const key = bucket.volume?.id ?? '__unassigned__';
+              const isCollapsed = Boolean(collapsedVolumes[key]);
+              return (
+                <div key={key} className="volume-list-group">
+                  <button
+                    type="button"
+                    className="volume-list-header"
+                    onClick={() =>
+                      setCollapsedVolumes((prev) => ({ ...prev, [key]: !prev[key] }))
+                    }
+                  >
+                    <span className="row" style={{ gap: 5, minWidth: 0 }}>
+                      {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                      <span className="volume-list-title">
+                        {bucket.volume ? bucket.volume.title : '未分卷章节'}
+                      </span>
+                    </span>
+                    <span className="volume-list-count">{bucket.items.length}</span>
+                  </button>
+                  {!isCollapsed && bucket.items.map(renderRow)}
                 </div>
-                <div className="list-row-meta">
-                  <span>{countChineseAndWords(ch.content).toLocaleString()} 字</span>
-                  <span>
-                    {ch.reviews.filter((r) => !r.resolved).length > 0
-                      ? `${ch.reviews.filter((r) => !r.resolved).length} 条意见`
-                      : ch.versions.length > 0
-                        ? `${ch.versions.length} 版`
-                        : '—'}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
+              );
+            });
+          })()}
         </div>
 
         <div style={{ padding: '10px 12px', borderTop: '1px solid var(--border-subtle)' }}>
@@ -799,10 +1059,32 @@ export function ChaptersView({ book }: Props) {
           </button>
         </div>
       </div>
+        <div
+          className={`split-resizer ${draggingPane === 'list' ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整章节栏宽度，双击重置"
+          title="拖动调整章节栏宽度（双击恢复默认）"
+          onPointerDown={(e) => startPaneResize('list', e)}
+          onDoubleClick={() => resetPaneWidth('list')}
+        />
+        </>
+      )}
 
       <div className="editor-center">
         <div className="editor-toolbar">
           <div className="editor-toolbar-group">
+            {!focusMode && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => setChapterListOpen((v) => !v)}
+                title={chapterListOpen ? '收起章节列表' : '展开章节列表'}
+                aria-label={chapterListOpen ? '收起章节列表' : '展开章节列表'}
+              >
+                {chapterListOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
+              </button>
+            )}
             <span className={`badge ${STATUS_LABEL[chapter.status].cls}`} style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
               {STATUS_LABEL[chapter.status].text}
             </span>
@@ -849,6 +1131,29 @@ export function ChaptersView({ book }: Props) {
                 </button>
               </>
             )}
+            {focusMode && (
+              <>
+                <span className="editor-toolbar-divider" />
+                <div className="segmented-pill" role="group" aria-label="版心宽度">
+                  {(
+                    [
+                      ['narrow', '窄版'],
+                      ['standard', '标准'],
+                      ['wide', '宽版'],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`segmented-pill-btn ${editorWidthMode === mode ? 'active' : ''}`}
+                      onClick={() => updateSettings({ editorWidth: mode })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
 
           <div className="editor-toolbar-group">
@@ -890,6 +1195,16 @@ export function ChaptersView({ book }: Props) {
 
             <button
               type="button"
+              className={`btn btn-ghost btn-icon btn-sm ${focusMode ? 'is-active' : ''}`}
+              onClick={toggleFocusMode}
+              title={focusMode ? '退出专注写作模式 (⌘\\)' : '专注写作模式 (⌘\\)'}
+              aria-label={focusMode ? '退出专注写作模式' : '专注写作模式'}
+            >
+              {focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            </button>
+
+            <button
+              type="button"
               className="btn btn-ghost btn-icon btn-sm"
               title="移入回收站"
               aria-label="移入回收站"
@@ -905,99 +1220,209 @@ export function ChaptersView({ book }: Props) {
             >
               <Trash2 size={14} />
             </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon btn-sm"
-              onClick={() => {
-                const next = !inspectorOpen;
-                setInspectorOpen(next);
-                if (next && assistantOpen) {
-                  inspectorBeforeAssistantRef.current = true;
-                  setAssistantOpen(false);
-                }
-              }}
-              title={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
-              aria-label={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
-            >
-              {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
-            </button>
+            {!focusMode && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                onClick={() => {
+                  const next = !inspectorOpen;
+                  setInspectorOpen(next);
+                  if (next && assistantOpen) {
+                    inspectorBeforeAssistantRef.current = true;
+                    setAssistantOpen(false);
+                  }
+                }}
+                title={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
+                aria-label={inspectorOpen ? '收起辅助栏' : '展开辅助栏'}
+              >
+                {inspectorOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+              </button>
+            )}
           </div>
         </div>
 
         {findOpen && (
-          <div className="find-bar">
-            <input
-              ref={findInputRef}
-              className="input"
-              style={{ width: 170, padding: '4px 8px' }}
-              placeholder="查找内容（Enter 下一处）…"
-              value={findQuery}
-              onChange={(e) => setFindQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && findMatches > 0) {
-                  e.preventDefault();
-                  jumpToMatch(e.shiftKey ? clampedMatchIdx - 1 : clampedMatchIdx + 1);
-                } else if (e.key === 'Escape') {
-                  setFindOpen(false);
-                }
-              }}
-              autoFocus
-            />
-            <span style={{ fontSize: 12, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums', minWidth: 74 }}>
-              {findQuery ? (findMatches > 0 ? `第 ${clampedMatchIdx + 1} / ${findMatches} 处` : '无匹配') : '仅查当前章'}
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon btn-sm"
-              disabled={findMatches === 0}
-              onClick={() => jumpToMatch(clampedMatchIdx - 1)}
-              title="上一处 (Shift+Enter)"
-            >
-              <ChevronUp size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon btn-sm"
-              disabled={findMatches === 0}
-              onClick={() => jumpToMatch(clampedMatchIdx + 1)}
-              title="下一处 (Enter)"
-            >
-              <ChevronDown size={14} />
-            </button>
-            {!isReadOnly && (
-              <>
-                <input
-                  className="input"
-                  style={{ width: 150, padding: '4px 8px' }}
-                  placeholder="替换为…"
-                  value={replaceQuery}
-                  onChange={(e) => setReplaceQuery(e.target.value)}
-                />
+          <div className="find-bar-wrap">
+            <div className="find-bar">
+              <div className="segmented-pill" role="group" aria-label="查找范围">
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  disabled={!findQuery || findMatches === 0}
-                  onClick={replaceCurrentMatch}
+                  className={`segmented-pill-btn ${findScope === 'chapter' ? 'active' : ''}`}
+                  onClick={() => setFindScope('chapter')}
                 >
-                  替换
+                  当前章
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm"
-                  disabled={!findQuery || findMatches === 0}
+                  className={`segmented-pill-btn ${findScope === 'book' ? 'active' : ''}`}
                   onClick={() => {
-                    const count = findMatches;
-                    updateChapterContent(book.id, chapter.chapterNumber, chapter.content.split(findQuery).join(replaceQuery));
-                    pushToast(`已替换 ${count} 处`, 'success');
+                    setFindScope('book');
+                    setBookResultsOpen(true);
                   }}
                 >
-                  全部替换
+                  全书
                 </button>
-              </>
+              </div>
+              <input
+                ref={findInputRef}
+                className="input"
+                style={{ width: 176, padding: '4px 8px' }}
+                placeholder={findScope === 'book' ? '全书查找（Enter 下一处）…' : '查找内容（Enter 下一处）…'}
+                value={findQuery}
+                onChange={(e) => setFindQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (findScope === 'book' && bookSearch.matches.length > 0) {
+                      jumpToBookMatch(e.shiftKey ? clampedBookMatchIdx - 1 : clampedBookMatchIdx + 1);
+                    } else if (findScope === 'chapter' && findMatches > 0) {
+                      jumpToMatch(e.shiftKey ? clampedMatchIdx - 1 : clampedMatchIdx + 1);
+                    }
+                  } else if (e.key === 'Escape') {
+                    setFindOpen(false);
+                  }
+                }}
+                autoFocus
+              />
+              <span style={{ fontSize: 12, color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums', minWidth: 86 }}>
+                {findScope === 'book'
+                  ? findQuery
+                    ? bookSearch.matches.length > 0
+                      ? `${clampedBookMatchIdx + 1}/${bookSearch.matches.length} 处 · ${bookSearch.matchedChapters} 章`
+                      : '全书无匹配'
+                    : `共 ${book.chapters.length} 章`
+                  : findQuery
+                    ? findMatches > 0
+                      ? `第 ${clampedMatchIdx + 1} / ${findMatches} 处`
+                      : '无匹配'
+                    : '仅查当前章'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                disabled={findScope === 'book' ? bookSearch.matches.length === 0 : findMatches === 0}
+                onClick={() =>
+                  findScope === 'book'
+                    ? jumpToBookMatch(clampedBookMatchIdx - 1)
+                    : jumpToMatch(clampedMatchIdx - 1)
+                }
+                title="上一处 (Shift+Enter)"
+              >
+                <ChevronUp size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                disabled={findScope === 'book' ? bookSearch.matches.length === 0 : findMatches === 0}
+                onClick={() =>
+                  findScope === 'book'
+                    ? jumpToBookMatch(clampedBookMatchIdx + 1)
+                    : jumpToMatch(clampedMatchIdx + 1)
+                }
+                title="下一处 (Enter)"
+              >
+                <ChevronDown size={14} />
+              </button>
+              {(findScope === 'book' || !isReadOnly) && (
+                <>
+                  <input
+                    className="input"
+                    style={{ width: 150, padding: '4px 8px' }}
+                    placeholder="替换为…"
+                    value={replaceQuery}
+                    onChange={(e) => setReplaceQuery(e.target.value)}
+                  />
+                  {findScope === 'chapter' && !isReadOnly && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!findQuery || findMatches === 0}
+                        onClick={replaceCurrentMatch}
+                      >
+                        替换
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!findQuery || findMatches === 0}
+                        onClick={() => {
+                          const count = findMatches;
+                          updateChapterContent(book.id, chapter.chapterNumber, chapter.content.split(findQuery).join(replaceQuery));
+                          pushToast(`已替换 ${count} 处`, 'success');
+                        }}
+                      >
+                        全部替换
+                      </button>
+                    </>
+                  )}
+                  {findScope === 'book' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!findQuery || bookSearch.editableMatchCount === 0}
+                      onClick={triggerBookReplaceAll}
+                      title="仅替换未定稿章节，自动保护已定稿不可变快照"
+                    >
+                      全书替换 ({bookSearch.editableMatchCount})
+                    </button>
+                  )}
+                </>
+              )}
+              {findScope === 'book' && bookSearch.matches.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ fontSize: 11.5 }}
+                  onClick={() => setBookResultsOpen((v) => !v)}
+                >
+                  {bookResultsOpen ? '收起列表' : `展开列表 (${bookSearch.matches.length})`}
+                </button>
+              )}
+              <button type="button" className="btn btn-ghost btn-icon btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setFindOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+
+            {findScope === 'book' && findQuery && bookResultsOpen && bookSearch.matches.length > 0 && (
+              <div className="cross-find-results">
+                {bookSearch.finalizedMatchCount > 0 && (
+                  <div className="cross-find-notice">
+                    <Lock size={11} />
+                    <span>
+                      其中 {bookSearch.finalizedChapterCount} 个已定稿章节共 {bookSearch.finalizedMatchCount} 处匹配受不可变快照保护，全书替换时将自动跳过。
+                    </span>
+                  </div>
+                )}
+                {bookSearch.matches.slice(0, 120).map((m, idx) => (
+                  <button
+                    key={`${m.chapterNumber}-${m.start}`}
+                    type="button"
+                    className={`cross-find-row ${idx === clampedBookMatchIdx ? 'active' : ''}`}
+                    onClick={() => jumpToBookMatch(idx)}
+                  >
+                    <span className="cross-find-chap">
+                      第 {m.chapterNumber} 章 · {m.chapterTitle}
+                      {m.chapterStatus === 'finalized' && (
+                        <span className="badge badge-sage" style={{ marginLeft: 5, fontSize: 10, padding: '0 5px' }}>
+                          已定稿
+                        </span>
+                      )}
+                    </span>
+                    <span className="cross-find-snippet">
+                      {m.previewBefore}
+                      <mark className="cross-find-mark">{m.matchText}</mark>
+                      {m.previewAfter}
+                    </span>
+                  </button>
+                ))}
+                {bookSearch.matches.length > 120 && (
+                  <div className="cross-find-notice">
+                    仅展示前 120 条命中，可使用「上一处 / 下一处」遍历全部 {bookSearch.matches.length} 处。
+                  </div>
+                )}
+              </div>
             )}
-            <button type="button" className="btn btn-ghost btn-icon btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setFindOpen(false)}>
-              <X size={14} />
-            </button>
           </div>
         )}
 
@@ -1107,7 +1532,7 @@ export function ChaptersView({ book }: Props) {
               })}
             </div>
           ) : (
-            <div className="paper-sheet">
+            <div className={`paper-sheet paper-width-${editorWidthMode}`}>
               {book.unsavedCopy && (() => {
                 const uc = book.unsavedCopy;
                 const ucChapter = book.chapters.find((c) => c.chapterNumber === uc.chapterNumber);
@@ -1478,9 +1903,138 @@ export function ChaptersView({ book }: Props) {
             </div>
           )}
         </div>
+
+        {!isDiffActive && selectedText.length > 0 && !customSelOpen && !annInputOpen && (
+          <div className="selection-float-dock" role="toolbar" aria-label="选区快捷 AI 工具条">
+            <div className="selection-float-bar">
+              <span className="selection-float-count">
+                {selBusy ? 'AI 处理中…' : `已选 ${selectedText.length} 字`}
+              </span>
+              <span className="selection-float-sep" />
+              {!isReadOnly ? (
+                <>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => void applySelectionAction('continue')}
+                    title="衔接续写选中片段之后的内容"
+                  >
+                    <PenLine size={12} />
+                    续写
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => void applySelectionAction('polish')}
+                    title="保留原意润色文笔"
+                  >
+                    <Sparkles size={12} />
+                    润色
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => void applySelectionAction('expand')}
+                    title="丰富动作、感官与细节描写"
+                  >
+                    <Expand size={12} />
+                    扩写
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => void applySelectionAction('dialogue')}
+                    title="改写为更具人物张力的对话"
+                  >
+                    <MessageSquareQuote size={12} />
+                    对话化
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => {
+                      setCustomSelOpen(true);
+                      setAnnInputOpen(false);
+                    }}
+                  >
+                    <SlidersHorizontal size={12} />
+                    按意见改
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn is-accent"
+                    disabled={selBusy}
+                    onClick={() => {
+                      setAnnInputOpen(true);
+                      setCustomSelOpen(false);
+                    }}
+                  >
+                    <MessageSquarePlus size={12} />
+                    批注
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    disabled={selBusy}
+                    onClick={() => askAssistantWithSnippet(selectedText)}
+                  >
+                    <MessageSquare size={12} />
+                    问助手
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="selection-float-btn"
+                    onClick={() => void copyToClipboard(selectedText, '所选文字')}
+                  >
+                    <Copy size={12} />
+                    复制
+                  </button>
+                  <button
+                    type="button"
+                    className="selection-float-btn is-accent"
+                    onClick={() => askAssistantWithSnippet(selectedText)}
+                  >
+                    <MessageSquare size={12} />
+                    问助手
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="selection-float-close"
+                title="关闭选区工具条"
+                aria-label="关闭选区工具条"
+                onClick={() => {
+                  setSelStart(0);
+                  setSelEnd(0);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {inspectorOpen && (
+      {showInspector && (
+        <>
+        <div
+          className={`split-resizer ${draggingPane === 'inspector' ? 'is-dragging' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整审稿栏宽度，双击重置"
+          title="拖动调整审稿栏宽度（双击恢复默认）"
+          onPointerDown={(e) => startPaneResize('inspector', e)}
+          onDoubleClick={() => resetPaneWidth('inspector')}
+        />
         <aside className="inspector-pane">
           <div className="tabs">
             <button className={`tab-btn ${inspectorTab === 'review' ? 'active' : ''}`} onClick={() => setInspectorTab('review')}>
@@ -1515,6 +2069,53 @@ export function ChaptersView({ book }: Props) {
                   <Sparkles size={13} />
                   发起 AI 审稿
                 </button>
+
+                {!isReadOnly && chapter.content.trim() && (
+                  antiAiTotalHits > 0 ? (
+                    <div
+                      className="stack"
+                      style={{
+                        gap: 6,
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: 'var(--ochre-soft)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div className="row-between" style={{ gap: 6 }}>
+                        <strong style={{ color: 'var(--ochre)' }}>
+                          表达自检：发现 {antiAiTotalHits} 处常见 AI 味词句
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                          onClick={() => {
+                            const list = antiAiSignals
+                              .slice(0, 6)
+                              .map((h) => `「${h.phrase}」(${h.count}次)`)
+                              .join('、');
+                            void startReviseGeneration(
+                              book.id,
+                              chapter.chapterNumber,
+                              `请重点去除正文中高频的套话与解释性总结（本次扫描命中：${list}），改用具体动作、感官与克制留白呈现，保持情节事实与角色视角完全不变。`,
+                            );
+                          }}
+                        >
+                          <Wand2 size={11} />
+                          一键去味
+                        </button>
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                        命中：{antiAiSignals.slice(0, 5).map((h) => `「${h.phrase}」×${h.count}`).join(' · ')}
+                      </div>
+                    </div>
+                  ) : wordCount >= 120 ? (
+                    <div style={{ fontSize: 11, color: 'var(--sage)', padding: '2px 2px' }}>
+                      表达自检通过：未检出常见高频套话
+                    </div>
+                  ) : null
+                )}
 
                 {!isReadOnly && (
                   <div className="row">
@@ -1686,14 +2287,34 @@ export function ChaptersView({ book }: Props) {
                   <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     {v.wordCount.toLocaleString()} 字 · {v.kind === 'replaced-final' ? '只读历史定稿' : v.kind === 'finalized' ? '当前定稿' : '历史稿件'}
                   </div>
-                  <div className="row">
-                    <button className="btn btn-sm" onClick={() => setPreviewVersionId(v.id)}>预览</button>
+                  <div className="row" style={{ flexWrap: 'wrap' }}>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setVersionPreviewMode('content');
+                        setPreviewVersionId(v.id);
+                      }}
+                    >
+                      预览
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setVersionPreviewMode('diff');
+                        setVersionDiffOnlyChanged(true);
+                        setPreviewVersionId(v.id);
+                      }}
+                    >
+                      <GitCompareArrows size={12} />
+                      对比
+                    </button>
                     <button className="btn btn-sm" onClick={() => restoreVersionAsDraft(book.id, chapter.chapterNumber, v.id)}>回退为草稿</button>
                   </div>
                 </div>
               ))}
           </div>
         </aside>
+        </>
       )}
 
       {finalizeConfirmOpen && (
@@ -1736,17 +2357,118 @@ export function ChaptersView({ book }: Props) {
 
       {previewVersion && (
         <div className="overlay-backdrop" onClick={() => setPreviewVersionId(null)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-panel"
+            style={{ width: versionPreviewMode === 'diff' ? 780 : 660, maxWidth: '92vw' }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
-              <h3 className="modal-title">{previewVersion.label}（只读预览）</h3>
+              <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+                <h3 className="modal-title">{previewVersion.label}</h3>
+                <div className="segmented-pill" role="group" aria-label="版本查看模式">
+                  <button
+                    type="button"
+                    className={`segmented-pill-btn ${versionPreviewMode === 'content' ? 'active' : ''}`}
+                    onClick={() => setVersionPreviewMode('content')}
+                  >
+                    全文预览
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-pill-btn ${versionPreviewMode === 'diff' ? 'active' : ''}`}
+                    onClick={() => setVersionPreviewMode('diff')}
+                  >
+                    与当前正文对比
+                  </button>
+                </div>
+              </div>
               <button className="btn btn-ghost btn-icon btn-sm" onClick={() => setPreviewVersionId(null)}>
                 <X size={16} />
               </button>
             </div>
             <div className="modal-body">
-              <div style={{ fontFamily: 'var(--font-serif)', whiteSpace: 'pre-wrap', lineHeight: 1.9, fontSize: 15 }}>
-                {previewVersion.content}
-              </div>
+              {versionPreviewMode === 'content' ? (
+                <div style={{ fontFamily: 'var(--font-serif)', whiteSpace: 'pre-wrap', lineHeight: 1.9, fontSize: 15 }}>
+                  {previewVersion.content}
+                </div>
+              ) : (
+                <div className="stack" style={{ gap: 12 }}>
+                  <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                    <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
+                      <span className="badge badge-ochre">修改 {previewVersionDiffStats.changed} 段</span>
+                      <span className="badge badge-sage">新增 {previewVersionDiffStats.added} 段</span>
+                      <span className="badge badge-vermilion">删除 {previewVersionDiffStats.removed} 段</span>
+                      <span className="badge badge-neutral">未变 {previewVersionDiffStats.same} 段</span>
+                    </div>
+                    <label className="row" style={{ fontSize: 12, cursor: 'pointer', color: 'var(--text-secondary)' }}>
+                      <input
+                        type="checkbox"
+                        checked={versionDiffOnlyChanged}
+                        onChange={(e) => setVersionDiffOnlyChanged(e.target.checked)}
+                      />
+                      仅看改动段落
+                    </label>
+                  </div>
+
+                  {previewVersionDiffStats.changed +
+                    previewVersionDiffStats.added +
+                    previewVersionDiffStats.removed ===
+                  0 ? (
+                    <div className="empty-state" style={{ padding: '32px 16px' }}>
+                      该历史版本与当前正文内容完全一致。
+                    </div>
+                  ) : (
+                    previewVersionDiff
+                      .map((block, idx) => ({ block, idx }))
+                      .filter(({ block }) => !versionDiffOnlyChanged || block.kind !== 'same')
+                      .map(({ block, idx }) =>
+                        block.kind === 'same' ? (
+                          <div
+                            key={block.id}
+                            style={{
+                              padding: '6px 10px',
+                              fontFamily: 'var(--font-serif)',
+                              fontSize: 13.5,
+                              lineHeight: 1.75,
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <span className="badge badge-neutral" style={{ fontSize: 10, marginRight: 6 }}>
+                              P{idx + 1} 未变
+                            </span>
+                            {block.original}
+                          </div>
+                        ) : (
+                          <div key={block.id} className="diff-block">
+                            <div className="row-between" style={{ marginBottom: 6 }}>
+                              <span
+                                className={`badge ${
+                                  block.kind === 'added'
+                                    ? 'badge-sage'
+                                    : block.kind === 'removed'
+                                      ? 'badge-vermilion'
+                                      : 'badge-ochre'
+                                }`}
+                              >
+                                P{idx + 1} ·{' '}
+                                {block.kind === 'added'
+                                  ? '当前稿新增'
+                                  : block.kind === 'removed'
+                                    ? '当前稿已删'
+                                    : '段落改动'}
+                              </span>
+                              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                                红：历史版本 · 绿：当前正文
+                              </span>
+                            </div>
+                            {block.original && <div className="diff-del">{block.original}</div>}
+                            {block.revised && <div className="diff-add">{block.revised}</div>}
+                          </div>
+                        ),
+                      )
+                  )}
+                </div>
+              )}
             </div>
             <div className="modal-footer">
               <button className="btn" onClick={() => setPreviewVersionId(null)}>关闭</button>

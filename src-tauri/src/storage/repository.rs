@@ -192,11 +192,23 @@ impl LibraryStore {
             .get("coverConfig")
             .map(serde_json::to_string)
             .transpose()?;
+        let volumes_json = book
+            .get("volumes")
+            .map(serde_json::to_string)
+            .transpose()?;
+        let fact_ledger_json = book
+            .get("factLedger")
+            .map(serde_json::to_string)
+            .transpose()?;
+        let key_items_json = book
+            .get("keyItems")
+            .map(serde_json::to_string)
+            .transpose()?;
 
         tx.execute("DELETE FROM project_meta", [])?;
         tx.execute(
-            "INSERT INTO project_meta (id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO project_meta (id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 title,
@@ -206,7 +218,10 @@ impl LibraryStore {
                 updated_at,
                 setup_json,
                 arch_json,
-                cover_cfg_json
+                cover_cfg_json,
+                volumes_json,
+                fact_ledger_json,
+                key_items_json
             ],
         )?;
 
@@ -421,24 +436,39 @@ impl LibraryStore {
 
     pub fn load_book_full(&self, book_id: &str) -> AppResult<Value> {
         let conn = self.open_existing_conn(book_id)?;
-        let (id, title, subtitle, cover_tone, created_at, updated_at, setup_raw, arch_raw, cover_raw) =
-            conn.query_row(
-                "SELECT id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json FROM project_meta LIMIT 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                    ))
-                },
-            )?;
+        let (
+            id,
+            title,
+            subtitle,
+            cover_tone,
+            created_at,
+            updated_at,
+            setup_raw,
+            arch_raw,
+            cover_raw,
+            volumes_raw,
+            fact_ledger_raw,
+            key_items_raw,
+        ) = conn.query_row(
+            "SELECT id, title, subtitle, cover_tone, created_at, updated_at, setup_json, architecture_json, cover_config_json, volumes_json, fact_ledger_json, key_items_json FROM project_meta LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                ))
+            },
+        )?;
 
         let read_list = |sql: &str| -> AppResult<Vec<Value>> {
             let mut stmt = conn.prepare(sql)?;
@@ -473,6 +503,15 @@ impl LibraryStore {
 
         if let Some(cfg) = cover_raw {
             obj["coverConfig"] = serde_json::from_str(&cfg)?;
+        }
+        if let Some(vols) = volumes_raw {
+            obj["volumes"] = serde_json::from_str(&vols)?;
+        }
+        if let Some(facts) = fact_ledger_raw {
+            obj["factLedger"] = serde_json::from_str(&facts)?;
+        }
+        if let Some(items) = key_items_raw {
+            obj["keyItems"] = serde_json::from_str(&items)?;
         }
         match self.load_unsaved_copy_checked(book_id)? {
             (Some(unsaved), _) => {

@@ -44,6 +44,7 @@ type RightPaneMode = 'doc' | 'archive' | 'create' | 'search';
 
 export function KnowledgeView({ book }: Props) {
   const {
+    settings,
     activeChapterNumber,
     addKnowledgeDoc,
     updateKnowledgeDoc,
@@ -168,7 +169,44 @@ export function KnowledgeView({ book }: Props) {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await backendClient.searchKnowledgeLanes(book.id, trimmed, scopeChapter, true);
+        const embModel = settings.routing.embedding
+          ? settings.models.find((m) => m.id === settings.routing.embedding) ?? null
+          : null;
+        const rrModel = settings.routing.rerank
+          ? settings.models.find((m) => m.id === settings.routing.rerank) ?? null
+          : null;
+        const res =
+          embModel || rrModel
+            ? await backendClient.searchKnowledgeHybrid({
+                bookId: book.id,
+                query: trimmed,
+                currentChapter: scopeChapter,
+                includeFinalizedLane: true,
+                embeddingModel: embModel
+                  ? {
+                      id: embModel.id,
+                      name: embModel.name,
+                      protocol: embModel.protocol,
+                      baseUrl: embModel.baseUrl,
+                      modelName: embModel.modelName,
+                      contextWindow: embModel.contextWindow,
+                      isLocal: embModel.isLocal,
+                    }
+                  : null,
+                rerankModel: rrModel
+                  ? {
+                      id: rrModel.id,
+                      name: rrModel.name,
+                      protocol: rrModel.protocol,
+                      baseUrl: rrModel.baseUrl,
+                      modelName: rrModel.modelName,
+                      contextWindow: rrModel.contextWindow,
+                      isLocal: rrModel.isLocal,
+                    }
+                  : null,
+                proxy: settings.proxy,
+              })
+            : await backendClient.searchKnowledgeLanes(book.id, trimmed, scopeChapter, true);
         if (cancelled || !res) return;
         const merged: DisplayHit[] = [
           ...res.authorMaterial.map((h) => ({
@@ -619,10 +657,10 @@ export function KnowledgeView({ book }: Props) {
               <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
                 <div>
                   <h1 className="page-title" style={{ fontSize: 18 }}>
-                    分道检索与防剧透测试
+                    资料检索与防剧透核验
                   </h1>
                   <p className="page-desc">
-                    创作资料道 ≤ 16 段、定稿章节道 ≤ 5 段（自动排除 ≥ 第 {scopeChapter} 章与拆书参考）。
+                    按当前写作进度检索创作资料与已定稿前文，自动避开第 {scopeChapter} 章及之后内容与拆书参考。
                   </p>
                 </div>
                 <div className="row" style={{ gap: 8 }}>

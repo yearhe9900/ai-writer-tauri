@@ -429,6 +429,8 @@ fn build_blueprint_section(book: &Value, bp: Option<&Value>, chapter_number: i64
     let hook = str_field(Some(b), "hook");
     let start_state = str_field(Some(b), "startState");
     let end_state = str_field(Some(b), "endState");
+    let inherited_hook = str_field(Some(b), "inheritedHook");
+    let reader_payoff = str_field(Some(b), "readerPayoff");
     let must_avoid = str_field(Some(b), "mustAvoid");
     let notes = str_field(Some(b), "notes");
     let pov_id = str_field(Some(b), "povCharacterId");
@@ -467,6 +469,20 @@ fn build_blueprint_section(book: &Value, bp: Option<&Value>, chapter_number: i64
     }
     if !hook.is_empty() {
         lines.push(format!("- {}：{}", if is_en { "Ending Hook" } else { "章末钩子" }, hook));
+    }
+    if !inherited_hook.is_empty() {
+        lines.push(format!(
+            "- {}：{}",
+            if is_en { "Inherited Hook To Address" } else { "承接上章钩子（优先兑现）" },
+            inherited_hook
+        ));
+    }
+    if !reader_payoff.is_empty() {
+        lines.push(format!(
+            "- {}：{}",
+            if is_en { "Reader Payoff & Net Change" } else { "本章读者回报与实质净变化" },
+            reader_payoff
+        ));
     }
     if !start_state.is_empty() {
         lines.push(format!("- {}：{}", if is_en { "Opening State" } else { "起始状态" }, start_state));
@@ -590,6 +606,239 @@ fn build_continuity_sections(
         .unwrap_or_default();
 
     (prev_section, beat_section, existing_draft_section)
+}
+
+fn anti_ai_rule_text(id: &str, is_en: bool) -> Option<&'static str> {
+    match id {
+        "no-empty-emotion" => Some(if is_en {
+            "Externalize emotions through physical beats and sensory details instead of abstract emotional summaries."
+        } else {
+            "禁止空泛情绪直说，改用微动作、停顿与感官细节外显情绪。"
+        }),
+        "no-ending-summary" => Some(if is_en {
+            "Do not end paragraphs or chapters with preachiness or thematic summary clichés."
+        } else {
+            "禁止段尾或章尾强行拔高升华、说教或做宿命总结。"
+        }),
+        "no-exposition-dialogue" => Some(if is_en {
+            "Never use dialogue as an info-dump for lore both speakers already know."
+        } else {
+            "禁止台词替作者解释背景设定，人物只说当下立场该说的话。"
+        }),
+        "no-cliche-phrases" => Some(if is_en {
+            "Suppress overused AI clichés and favor plain, exact verbs."
+        } else {
+            "刻意压制“空气仿佛凝固”“嘴角勾起弧度”“不禁”“一时间”等高频模板词。"
+        }),
+        "vary-sentence-rhythm" => Some(if is_en {
+            "Vary sentence length and paragraph cadence; break mechanical triads."
+        } else {
+            "打破工整排比与均匀三段式，长短句随张力自然错落。"
+        }),
+        "show-subtext" => Some(if is_en {
+            "Preserve subtext in tense exchanges; let characters withhold or deflect."
+        } else {
+            "重要对话保留潜台词与欲言又止，不把动机一次性说透。"
+        }),
+        "sensory-grounding" => Some(if is_en {
+            "Ground scenes in concrete light, sound, temperature, and physical props."
+        } else {
+            "场景落回具象光线、声响、材质与器物，避免真空纯对话。"
+        }),
+        "preserve-period-voice" => Some(if is_en {
+            "Maintain period- and genre-appropriate diction; avoid anachronistic slang or essay transitions."
+        } else {
+            "贴合时代与题材语感，避开违和的现代网感词或“与此同时/值得注意的是”等公文腔。"
+        }),
+        _ => None,
+    }
+}
+
+fn build_anti_ai_section(book: &Value, is_en: bool) -> String {
+    let setup = book.get("setup");
+    let default_ids = [
+        "no-empty-emotion",
+        "no-ending-summary",
+        "no-exposition-dialogue",
+        "no-cliche-phrases",
+    ];
+    let ids: Vec<&str> = match setup.and_then(|s| s.get("antiAiRuleIds")).and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        None => default_ids.to_vec(),
+    };
+    let mut lines = Vec::new();
+    for (idx, id) in ids.iter().enumerate() {
+        if let Some(txt) = anti_ai_rule_text(id, is_en) {
+            lines.push(format!("{}. {txt}", idx + 1));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}\n{}",
+        if is_en {
+            "[Expression & Anti-AI Voice Constraints]"
+        } else {
+            "【去 AI 味表达约束（仅作用于文字表达，不改变剧情结构）】"
+        },
+        lines.join("\n")
+    )
+}
+
+fn build_steering_directives_section(book: &Value, is_en: bool) -> String {
+    let Some(arr) = book
+        .get("setup")
+        .and_then(|s| s.get("steeringDirectives"))
+        .and_then(|v| v.as_array())
+    else {
+        return String::new();
+    };
+    let active: Vec<String> = arr
+        .iter()
+        .filter(|item| item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false))
+        .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("- {s}"))
+        .collect();
+    if active.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}\n{}",
+        if is_en {
+            "[Author Persistent Steering Directives — High Priority]"
+        } else {
+            "【作者长期写作叮嘱（高优先级，每章必须遵守）】"
+        },
+        active.join("\n")
+    )
+}
+
+fn build_fact_ledger_section(book: &Value, chapter_number: i64, is_en: bool) -> String {
+    let Some(arr) = book.get("factLedger").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for item in arr {
+        let confirmed = item.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ch = item.get("chapterNumber").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
+        if !confirmed || ch >= chapter_number {
+            continue;
+        }
+        let cat = str_field(Some(item), "category");
+        let text = str_field(Some(item), "text");
+        if text.is_empty() {
+            continue;
+        }
+        // state_changed 仅取最近 15 章，completed / revealed 全量保留
+        if cat == "state_changed" && chapter_number - ch > 15 {
+            continue;
+        }
+        lines.push(format!(
+            "- {} {}",
+            if is_en {
+                format!("[Ch {ch}]")
+            } else {
+                format!("第 {ch} 章已确认：")
+            },
+            text
+        ));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}\n{}",
+        if is_en {
+            "[Confirmed Irreversible Facts — Do NOT Re-trigger or Contradict]"
+        } else {
+            "【已发生不可逆事实账本（严禁重复触发、重新追求或违背）】"
+        },
+        lines.join("\n")
+    )
+}
+
+fn build_key_items_section(
+    book: &Value,
+    chapter_number: i64,
+    pov_char_id: Option<&str>,
+    is_en: bool,
+) -> String {
+    let Some(arr) = book.get("keyItems").and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for item in arr {
+        let intro = item
+            .get("introducedChapter")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(i64::MAX);
+        if intro > chapter_number {
+            continue;
+        }
+        let name = str_field(Some(item), "name");
+        if name.is_empty() {
+            continue;
+        }
+        let kind = str_field(Some(item), "kind");
+        let status = str_field(Some(item), "status");
+        let holder_id = str_field(Some(item), "holderCharacterId");
+        let holder_name = str_field(Some(item), "holderName");
+        let summary = str_field(Some(item), "summary");
+
+        // 反派暗手/隐藏底牌遵循视角隔离：当前 POV 不持有且不在 knownBy 列表时标记为不可知
+        let pov_knows = if kind != "secret_card" && status != "hidden" {
+            true
+        } else if let Some(pov) = pov_char_id {
+            holder_id == pov
+                || item
+                    .get("knownByCharacterIds")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().any(|x| x.as_str() == Some(pov)))
+                    .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if !pov_knows {
+            continue;
+        }
+        let status_label = match status {
+            "held" => if is_en { "held" } else { "持有中" },
+            "hidden" => if is_en { "hidden" } else { "隐藏中" },
+            "transferred" => if is_en { "transferred" } else { "已转交" },
+            "lost" => if is_en { "lost" } else { "已遗失" },
+            "consumed" => if is_en { "consumed" } else { "已消耗" },
+            _ => status,
+        };
+        let holder_part = if holder_name.is_empty() {
+            String::new()
+        } else {
+            format!("｜{}：{}", if is_en { "Holder" } else { "持有人" }, holder_name)
+        };
+        lines.push(format!(
+            "- {name}（{status_label}{holder_part}）{}",
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!("：{}", take_chars_head(summary, 120))
+            }
+        ));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{}\n{}",
+        if is_en {
+            "[Key Items & Resources — Respect Possession & Consumption Boundaries]"
+        } else {
+            "【关键器物与资源状态（严禁凭空掏出或违背持有人与消耗状态）】"
+        },
+        lines.join("\n")
+    )
 }
 
 /// 按章组装提示词与透明诊断：
@@ -763,7 +1012,11 @@ pub fn assemble_chapter_context_with_overrides(
         String::new()
     };
 
-    // 7. 章节蓝图、写前细纲、前章衔接与已有草稿末尾
+    // 7. 表达约束、长期叮嘱、不可逆事实账本、关键器物、章节蓝图与前章衔接
+    let anti_ai_section = build_anti_ai_section(book, is_en);
+    let steering_section = build_steering_directives_section(book, is_en);
+    let fact_ledger_section = build_fact_ledger_section(book, chapter_number, is_en);
+    let key_items_section = build_key_items_section(book, chapter_number, pov_char_id, is_en);
     let blueprint_section = build_blueprint_section(book, bp, chapter_number, is_en);
     let (prev_section, beat_section, existing_draft_section) =
         build_continuity_sections(book, chapter_number, is_en);
@@ -806,19 +1059,40 @@ pub fn assemble_chapter_context_with_overrides(
     }
     let system_prompt = system_parts.join("\n\n");
 
-    // 9. 按权威顺序拼装 User 上下文（所有空段自动省略）
+    // 9. 按 Prompt Cache 稳定前缀优先顺序拼装 User 上下文（稳定书级前缀在前，动态章节段在后）
     let mut user_parts = Vec::new();
+    // ── 稳定书级前缀（跨章高复用，利于云端前缀缓存） ──
     if !profile_section.is_empty() {
         user_parts.push(profile_section.clone());
     }
     if !arch_section.is_empty() {
         user_parts.push(arch_section.clone());
     }
+    if !anti_ai_section.is_empty() {
+        user_parts.push(anti_ai_section.clone());
+    }
+    if !steering_section.is_empty() {
+        user_parts.push(steering_section.clone());
+    }
+    if !active_skills.is_empty() {
+        user_parts.push(format!(
+            "{}\n{}",
+            if is_en { "[Active Writing Skills]" } else { "【激活写作规则】" },
+            active_skills.join("\n\n")
+        ));
+    }
+    // ── 动态章节与进度相关上下文 ──
     if !characters_section.is_empty() {
         user_parts.push(characters_section.clone());
     }
     if !secret_section.is_empty() {
         user_parts.push(secret_section.clone());
+    }
+    if !fact_ledger_section.is_empty() {
+        user_parts.push(fact_ledger_section.clone());
+    }
+    if !key_items_section.is_empty() {
+        user_parts.push(key_items_section.clone());
     }
     if !author_section.is_empty() {
         user_parts.push(author_section.clone());
@@ -854,13 +1128,6 @@ pub fn assemble_chapter_context_with_overrides(
     }
     if !existing_draft_section.is_empty() {
         user_parts.push(existing_draft_section.clone());
-    }
-    if !active_skills.is_empty() {
-        user_parts.push(format!(
-            "{}\n{}",
-            if is_en { "[Active Writing Skills]" } else { "【激活写作规则】" },
-            active_skills.join("\n\n")
-        ));
     }
     if !author_note.trim().is_empty() {
         user_parts.push(format!(

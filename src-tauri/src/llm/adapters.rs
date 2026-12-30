@@ -1,11 +1,13 @@
 use crate::llm::types::{LlmMessage, LlmProtocol, ModelConfig};
+use crate::llm::usage::LlmUsageStats;
 use serde_json::{json, Value};
 
-/// 单条 SSE 载荷解析结果：区分深度思考增量、正文增量与流结束标记。
+/// 单条 SSE 载荷解析结果：区分深度思考增量、正文增量、用量统计与流结束标记。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SseDelta {
     pub thinking: Option<String>,
     pub content: Option<String>,
+    pub usage: Option<LlmUsageStats>,
     pub done: bool,
 }
 
@@ -162,14 +164,27 @@ pub fn extract_sse_parts(protocol: LlmProtocol, data_line: &str) -> SseDelta {
                 .or_else(|| non_empty_str(val.pointer("/choices/0/delta/reasoning")))
                 .or_else(|| non_empty_str(val.pointer("/choices/0/delta/thinking")));
             let content = non_empty_str(val.pointer("/choices/0/delta/content"));
+            let usage = val.get("usage").and_then(|u| {
+                let stats = LlmUsageStats {
+                    input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()),
+                    output_tokens: u.get("completion_tokens").and_then(|v| v.as_u64()),
+                    total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()),
+                    cached_input_tokens: u
+                        .pointer("/prompt_tokens_details/cached_tokens")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64())),
+                };
+                (!stats.is_empty()).then_some(stats)
+            });
             let finish = val
                 .pointer("/choices/0/finish_reason")
                 .and_then(|v| v.as_str())
                 .is_some_and(|r| !r.is_empty());
-            let done = finish && thinking.is_none() && content.is_none();
+            let done = finish && thinking.is_none() && content.is_none() && usage.is_none();
             SseDelta {
                 thinking,
                 content,
+                usage,
                 done,
             }
         }
@@ -184,22 +199,71 @@ pub fn extract_sse_parts(protocol: LlmProtocol, data_line: &str) -> SseDelta {
                     thinking: non_empty_str(val.get("delta")),
                     ..Default::default()
                 },
-                "response.completed" | "response.done" => SseDelta {
-                    done: true,
-                    ..Default::default()
-                },
+                "response.completed" | "response.done" => {
+                    let usage = val.pointer("/response/usage").and_then(|u| {
+                        let stats = LlmUsageStats {
+                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
+                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
+                            total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()),
+                            cached_input_tokens: u
+                                .pointer("/input_tokens_details/cached_tokens")
+                                .and_then(|v| v.as_u64()),
+                        };
+                        (!stats.is_empty()).then_some(stats)
+                    });
+                    SseDelta {
+                        usage,
+                        done: true,
+                        ..Default::default()
+                    }
+                }
                 _ => SseDelta::default(),
             }
         }
         LlmProtocol::Anthropic => {
             let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match kind {
+                "message_start" => {
+                    let usage = val.pointer("/message/usage").and_then(|u| {
+                        let stats = LlmUsageStats {
+                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
+                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
+                            total_tokens: None,
+                            cached_input_tokens: u
+                                .get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64()),
+                        };
+                        (!stats.is_empty()).then_some(stats)
+                    });
+                    SseDelta {
+                        usage,
+                        ..Default::default()
+                    }
+                }
+                "message_delta" => {
+                    let usage = val.get("usage").and_then(|u| {
+                        let stats = LlmUsageStats {
+                            input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
+                            output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
+                            total_tokens: None,
+                            cached_input_tokens: u
+                                .get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64()),
+                        };
+                        (!stats.is_empty()).then_some(stats)
+                    });
+                    SseDelta {
+                        usage,
+                        ..Default::default()
+                    }
+                }
                 "content_block_delta" => {
                     let thinking = non_empty_str(val.pointer("/delta/thinking"));
                     let content = non_empty_str(val.pointer("/delta/text"));
                     SseDelta {
                         thinking,
                         content,
+                        usage: None,
                         done: false,
                     }
                 }
@@ -231,9 +295,19 @@ pub fn extract_sse_parts(protocol: LlmProtocol, data_line: &str) -> SseDelta {
                     }
                 }
             }
+            let usage = val.get("usageMetadata").and_then(|u| {
+                let stats = LlmUsageStats {
+                    input_tokens: u.get("promptTokenCount").and_then(|v| v.as_u64()),
+                    output_tokens: u.get("candidatesTokenCount").and_then(|v| v.as_u64()),
+                    total_tokens: u.get("totalTokenCount").and_then(|v| v.as_u64()),
+                    cached_input_tokens: u.get("cachedContentTokenCount").and_then(|v| v.as_u64()),
+                };
+                (!stats.is_empty()).then_some(stats)
+            });
             SseDelta {
                 thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
                 content: (!content_buf.is_empty()).then_some(content_buf),
+                usage,
                 done: false,
             }
         }
@@ -321,6 +395,7 @@ mod tests {
             SseDelta {
                 thinking: None,
                 content: Some("海雾".into()),
+                usage: None,
                 done: false,
             }
         );
@@ -332,6 +407,7 @@ mod tests {
             SseDelta {
                 thinking: Some("先梳理冲突".into()),
                 content: None,
+                usage: None,
                 done: false,
             }
         );
@@ -376,9 +452,39 @@ mod tests {
             SseDelta {
                 thinking: Some("暗线核对".into()),
                 content: Some("潮声".into()),
+                usage: None,
                 done: false,
             }
         );
+    }
+
+    #[test]
+    fn parses_usage_and_cached_tokens_across_protocols() {
+        let openai = extract_sse_parts(
+            LlmProtocol::OpenAiCompatible,
+            r#"{"choices":[],"usage":{"prompt_tokens":3200,"completion_tokens":800,"total_tokens":4000,"prompt_tokens_details":{"cached_tokens":2000}}}"#,
+        );
+        assert_eq!(
+            openai.usage,
+            Some(LlmUsageStats {
+                input_tokens: Some(3200),
+                output_tokens: Some(800),
+                total_tokens: Some(4000),
+                cached_input_tokens: Some(2000),
+            })
+        );
+
+        let anth = extract_sse_parts(
+            LlmProtocol::Anthropic,
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5000,"cache_read_input_tokens":3600}}}"#,
+        );
+        assert_eq!(anth.usage.as_ref().and_then(|u| u.cached_input_tokens), Some(3600));
+
+        let gem = extract_sse_parts(
+            LlmProtocol::Gemini,
+            r#"{"candidates":[],"usageMetadata":{"promptTokenCount":4100,"candidatesTokenCount":900,"totalTokenCount":5000,"cachedContentTokenCount":2400}}"#,
+        );
+        assert_eq!(gem.usage.as_ref().and_then(|u| u.cached_input_tokens), Some(2400));
     }
 
     #[test]

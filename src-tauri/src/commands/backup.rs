@@ -2,6 +2,7 @@ use crate::backup::archive::{
     build_portable_archive_bytes, export_book_text, export_portable_archive,
     restore_portable_archive, restore_portable_archive_bytes,
 };
+use crate::backup::epub::{build_epub_bytes, build_split_chapters_zip_bytes};
 use crate::backup::importer::{parse_imported_document_bytes, ParsedImportedDocument};
 use crate::backup::webdav::{test_webdav, upload_archive, WebDavConfig, WebDavResult};
 use crate::error::{AppError, AppResult};
@@ -29,6 +30,52 @@ pub fn export_book_formatted(
 ) -> AppResult<String> {
     let book = state.library.load_book_full(&book_id)?;
     Ok(export_book_text(&book, &format, only_finalized))
+}
+
+#[tauri::command]
+pub fn export_book_epub_bytes(
+    state: State<'_, AppState>,
+    book_id: String,
+    only_finalized: bool,
+) -> AppResult<ArchiveBytesPayload> {
+    let (title, bytes) = build_epub_bytes(&state.library, &book_id, only_finalized)?;
+    let safe_title: String = title
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Ok(ArchiveBytesPayload {
+        file_name: format!("{}.epub", safe_title.trim()),
+        bytes,
+    })
+}
+
+#[tauri::command]
+pub fn export_book_split_zip_bytes(
+    state: State<'_, AppState>,
+    book_id: String,
+    only_finalized: bool,
+) -> AppResult<ArchiveBytesPayload> {
+    let (title, bytes) = build_split_chapters_zip_bytes(&state.library, &book_id, only_finalized)?;
+    let safe_title: String = title
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    Ok(ArchiveBytesPayload {
+        file_name: format!("{}-chapters.zip", safe_title.trim()),
+        bytes,
+    })
 }
 
 #[tauri::command]

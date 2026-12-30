@@ -1,5 +1,6 @@
 export type ThemeMode = 'light' | 'dark';
 export type UiLocale = 'zh-CN' | 'en-US' | 'ja-JP';
+export type EditorWidthMode = 'narrow' | 'standard' | 'wide';
 
 export interface AppLockSettings {
   enabled: boolean;
@@ -58,6 +59,13 @@ export interface BookCoverConfig {
   overlayTitle?: boolean;
 }
 
+export interface SteeringDirective {
+  id: string;
+  text: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
 export interface BookSetup {
   genre: string;
   audience: string;
@@ -67,6 +75,60 @@ export interface BookSetup {
   logline: string;
   styleNotes: string;
   mustAppearRules: string; // 支持 【第N章必现】要求
+  antiAiRuleIds?: string[]; // 启用的去 AI 味表达规则 ID
+  steeringDirectives?: SteeringDirective[]; // 持久化长期写作叮嘱
+}
+
+export interface FactLedgerEntry {
+  id: string;
+  chapterNumber: number;
+  category: 'completed' | 'revealed' | 'state_changed';
+  text: string;
+  source: 'author' | 'derived';
+  confirmed: boolean;
+  createdAt: string;
+}
+
+export interface KeyItemEntry {
+  id: string;
+  name: string;
+  kind: 'item' | 'clue' | 'credential' | 'secret_card';
+  holderCharacterId?: string;
+  holderName?: string;
+  status: 'held' | 'hidden' | 'transferred' | 'lost' | 'consumed';
+  summary: string;
+  introducedChapter: number;
+  lastUpdatedChapter: number;
+  knownByCharacterIds?: string[];
+}
+
+export interface LlmUsageRecord {
+  id: string;
+  bookId: string;
+  chapterNumber?: number;
+  stage: string;
+  modelName: string;
+  protocol: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+  cachedInputTokens?: number | null;
+  ttftMs?: number | null;
+  durationMs: number;
+  status: string;
+  createdAt: string;
+}
+
+export interface LlmUsageSummary {
+  totalCalls: number;
+  successCalls: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCachedTokens: number;
+  reportedUsageCalls: number;
+  reportedCacheCalls: number;
+  avgTtftMs: number | null;
+  records: LlmUsageRecord[];
 }
 
 export interface StorySecret {
@@ -193,6 +255,8 @@ export interface ChapterBlueprint {
   hook: string;
   startState?: string;
   endState?: string;
+  inheritedHook?: string; // 承接上章遗留钩子
+  readerPayoff?: string; // 本章给读者的可见回报（情绪/信息/爽点）
   mustAvoid?: string;
   povCharacterId?: string;
   characterIds: string[];
@@ -316,6 +380,14 @@ export interface PromptTemplateOverride {
 
 export type PromptTemplateMap = Partial<Record<string, PromptTemplateOverride>>;
 
+export interface BookVolume {
+  id: string;
+  title: string;
+  summary?: string;
+  startChapter: number;
+  endChapter: number;
+}
+
 export interface BookProject {
   id: string;
   title: string;
@@ -325,6 +397,9 @@ export interface BookProject {
   createdAt: string;
   updatedAt: string;
   setup: BookSetup;
+  volumes?: BookVolume[];
+  factLedger?: FactLedgerEntry[];
+  keyItems?: KeyItemEntry[];
   storySecrets: StorySecret[];
   architecture: BookArchitecture;
   characters: CharacterProfile[];
@@ -512,6 +587,7 @@ export interface AppSettings {
   theme: ThemeMode;
   locale: UiLocale;
   fontSize: number;
+  editorWidth?: EditorWidthMode;
   notifyWhenBackground: boolean;
   blueprintStateCheckAfterFinalize: boolean;
   creativeStrategy: 'balanced' | 'literary' | 'fast-paced' | 'suspense-tight';
@@ -531,13 +607,58 @@ export type AssistantActionType =
   | 'update_setup'
   | 'update_architecture'
   | 'add_character'
+  | 'update_character'
   | 'add_thread'
+  | 'update_thread'
   | 'add_story_secret'
+  | 'update_story_secret'
   | 'upsert_blueprint'
   | 'add_knowledge'
+  | 'add_steering_directive'
   | 'open_book'
   | 'start_draft'
   | 'start_review';
+
+export type AgentReadToolType =
+  | 'read_chapter'
+  | 'search_knowledge'
+  | 'get_character_state'
+  | 'list_threads'
+  | 'inspect_blueprints';
+
+export interface AssistantToolTrace {
+  id: string;
+  tool: AgentReadToolType;
+  label: string;
+  summary: string;
+  outputPreview: string;
+}
+
+export interface AssistantChoiceOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface AssistantChoicePrompt {
+  id: string;
+  question: string;
+  multiSelect?: boolean;
+  allowOther?: boolean;
+  otherPlaceholder?: string;
+  options: AssistantChoiceOption[];
+  submittedLabels?: string[];
+  submittedOtherText?: string;
+  submittedAt?: string;
+}
+
+export interface AssistantContextPin {
+  id: string;
+  kind: 'chapter' | 'character' | 'thread' | 'knowledge';
+  refId: string;
+  label: string;
+}
 
 export interface AssistantActionItem {
   id: string;
@@ -569,5 +690,8 @@ export interface AssistantMessage {
   errorMessage?: string;
   actions?: AssistantActionItem[];
   fieldCandidates?: FieldCandidateItem[];
+  choices?: AssistantChoicePrompt;
+  toolTraces?: AssistantToolTrace[];
+  contextPins?: AssistantContextPin[];
   canUndo?: boolean;
 }

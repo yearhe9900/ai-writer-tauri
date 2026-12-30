@@ -6,6 +6,10 @@ import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
 import { AutoTextarea } from '../components/AutoTextarea';
 import { FieldDiff } from '../components/FieldDiff';
 import { detectStyleLeaks } from '../utils/styleSample';
+import {
+  BUILTIN_ANTI_AI_RULES,
+  resolveEffectiveAntiAiRuleIds,
+} from '../utils/antiAiRules';
 import { uid } from '../utils/format';
 import { CustomSelect } from '../components/CustomSelect';
 import { GenreSelect } from '../components/GenreSelect';
@@ -17,12 +21,19 @@ interface Props {
 export function SetupView({ book }: Props) {
   const {
     updateSetup,
+    toggleAntiAiRule,
+    addSteeringDirective,
+    toggleSteeringDirective,
+    deleteSteeringDirective,
     upsertStorySecret,
     deleteStorySecret,
     pushToast,
     setStage,
   } = useAppStore();
   const s = book.setup;
+  const activeAntiAiIds = resolveEffectiveAntiAiRuleIds(s.antiAiRuleIds);
+  const directives = s.steeringDirectives ?? [];
+  const [newDirective, setNewDirective] = useState('');
 
   const [secretsExpanded, setSecretsExpanded] = useState(book.storySecrets.length > 0);
   const [secTitle, setSecTitle] = useState('');
@@ -41,7 +52,7 @@ export function SetupView({ book }: Props) {
           <div>
             <h1 className="page-title">作品设定</h1>
             <p className="page-desc">
-              支持单栏 AI 微调、样章提取文风与「故事秘密」视角信息差隔离。
+              确立作品题材、文风基调与故事秘密边界，为全书定下创作基准。
             </p>
           </div>
           <button
@@ -179,6 +190,122 @@ export function SetupView({ book }: Props) {
             />
             <div className="field-hint">
               审稿时自动提取对应章号的必现项，并要求在正文中定位证据。
+            </div>
+          </div>
+        </div>
+
+        {/* 去 AI 味表达约束与长期写作叮嘱 */}
+        <div className="card stack" style={{ padding: 18, gap: 16 }}>
+          <div className="stack" style={{ gap: 8 }}>
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <strong style={{ fontSize: 14 }}>去 AI 味表达约束（已选 {activeAntiAiIds.length} 项）</strong>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                仅作用于文字表达与润色，不改变剧情结构与设定事实
+              </span>
+            </div>
+            <div className="anti-ai-grid">
+              {BUILTIN_ANTI_AI_RULES.map((rule) => {
+                const enabled = activeAntiAiIds.includes(rule.id);
+                return (
+                  <button
+                    key={rule.id}
+                    type="button"
+                    className={`anti-ai-chip ${enabled ? 'is-enabled' : ''}`}
+                    onClick={() => toggleAntiAiRule(book.id, rule.id)}
+                  >
+                    <div className="anti-ai-chip-title">{rule.label}</div>
+                    <div className="anti-ai-chip-desc">{rule.shortDesc}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            className="stack"
+            style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 14, gap: 8 }}
+          >
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <strong style={{ fontSize: 14 }}>
+                长期写作叮嘱（{directives.filter((d) => d.enabled).length} / {directives.length} 条生效中）
+              </strong>
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                以最高优先级注入后续每章起草、审稿与蓝图规划，随时可开关
+              </span>
+            </div>
+
+            {directives.length > 0 && (
+              <div className="stack" style={{ gap: 6 }}>
+                {directives.map((d) => (
+                  <div
+                    key={d.id}
+                    className="row-between"
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 7,
+                      background: 'var(--bg-elevated)',
+                      gap: 8,
+                    }}
+                  >
+                    <label
+                      className="row"
+                      style={{
+                        gap: 8,
+                        cursor: 'pointer',
+                        fontSize: 12.5,
+                        color: d.enabled ? 'var(--text-primary)' : 'var(--text-muted)',
+                        textDecoration: d.enabled ? 'none' : 'line-through',
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={d.enabled}
+                        onChange={() => toggleSteeringDirective(book.id, d.id)}
+                      />
+                      <span>{d.text}</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon btn-sm"
+                      style={{ width: 24, height: 24 }}
+                      onClick={() => deleteSteeringDirective(book.id, d.id)}
+                      aria-label="删除叮嘱"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                className="input"
+                placeholder="例如：主角对白保持冷淡克制，不解释动机；章末避免用突然响起的敲门声收尾…"
+                value={newDirective}
+                onChange={(e) => setNewDirective(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && newDirective.trim()) {
+                    e.preventDefault();
+                    addSteeringDirective(book.id, newDirective);
+                    setNewDirective('');
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!newDirective.trim()}
+                onClick={() => {
+                  addSteeringDirective(book.id, newDirective);
+                  setNewDirective('');
+                }}
+              >
+                <Plus size={13} />
+                添加叮嘱
+              </button>
             </div>
           </div>
         </div>

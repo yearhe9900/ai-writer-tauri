@@ -1,18 +1,21 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Archive,
   ArchiveRestore,
   ArrowUpRight,
+  BarChart3,
   CheckCircle2,
   Play,
+  RefreshCw,
   RotateCw,
   Square,
   Trash2,
   X,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
-import { GenerationRun } from '../types/novel';
+import { backendClient, isTauriRuntime } from '../services/client';
+import { GenerationRun, LlmUsageSummary } from '../types/novel';
 import { countChineseAndWords, formatShortDate } from '../utils/format';
 
 function compactStageText(r: GenerationRun): string {
@@ -45,6 +48,7 @@ function canContinueTask(r: GenerationRun): boolean {
 
 export function RunDrawer() {
   const {
+    activeBookId,
     runs,
     runDrawerOpen,
     runDrawerTab,
@@ -61,6 +65,34 @@ export function RunDrawer() {
   } = useAppStore();
 
   const [historyFilter, setHistoryFilter] = useState<'recent' | 'archived'>('recent');
+  const [usageScope, setUsageScope] = useState<'book' | 'all'>('book');
+  const [usageData, setUsageData] = useState<LlmUsageSummary | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+
+  const loadUsage = async (scope: 'book' | 'all' = usageScope) => {
+    if (!isTauriRuntime()) {
+      setUsageData(null);
+      return;
+    }
+    setUsageLoading(true);
+    try {
+      const res = await backendClient.listLlmUsage(
+        scope === 'book' && activeBookId ? activeBookId : undefined,
+        60,
+      );
+      setUsageData(res);
+    } catch {
+      setUsageData(null);
+    } finally {
+      setUsageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (runDrawerOpen && runDrawerTab === 'usage') {
+      void loadUsage(usageScope);
+    }
+  }, [runDrawerOpen, runDrawerTab, usageScope, activeBookId]);
 
   if (!runDrawerOpen) return null;
 
@@ -106,6 +138,14 @@ export function RunDrawer() {
             onClick={() => setRunDrawerOpen(true, 'diagnostics')}
           >
             上下文诊断
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${runDrawerTab === 'usage' ? 'active' : ''}`}
+            onClick={() => setRunDrawerOpen(true, 'usage')}
+          >
+            <BarChart3 size={12} />
+            AI 用量
           </button>
         </div>
 
@@ -372,6 +412,136 @@ export function RunDrawer() {
             ) : (
               <div className="empty-state">发起一次生成或审稿后可查看上下文诊断</div>
             ))}
+
+          {runDrawerTab === 'usage' && (
+            <div className="stack" style={{ gap: 12 }}>
+              <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <div className="segmented-pill">
+                  <button
+                    type="button"
+                    className={`segmented-pill-btn ${usageScope === 'book' ? 'active' : ''}`}
+                    onClick={() => setUsageScope('book')}
+                    disabled={!activeBookId}
+                  >
+                    当前作品
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-pill-btn ${usageScope === 'all' ? 'active' : ''}`}
+                    onClick={() => setUsageScope('all')}
+                  >
+                    全部记录
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={usageLoading}
+                  onClick={() => void loadUsage(usageScope)}
+                >
+                  <RefreshCw size={12} />
+                  {usageLoading ? '刷新中…' : '刷新'}
+                </button>
+              </div>
+
+              {!isTauriRuntime() ? (
+                <div className="empty-state">
+                  物理调用 Token 与前缀缓存统计将在桌面端自动记录。
+                </div>
+              ) : !usageData || usageData.totalCalls === 0 ? (
+                <div className="empty-state">暂无模型调用记录，发起一次写作或对话后将在此统计。</div>
+              ) : (
+                <>
+                  <div className="preview-stats">
+                    <div className="stat-tile">
+                      <div className="stat-num">{usageData.totalCalls}</div>
+                      <div className="stat-label">
+                        总调用（成功 {usageData.successCalls}）
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-num">
+                        {((usageData.totalInputTokens + usageData.totalOutputTokens) / 1000).toFixed(1)}k
+                      </div>
+                      <div className="stat-label">
+                        已报告总 Tokens（覆盖 {usageData.reportedUsageCalls} 次）
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-num">
+                        {usageData.reportedCacheCalls > 0
+                          ? `${Math.round(
+                              (usageData.totalCachedTokens /
+                                Math.max(1, usageData.totalInputTokens)) *
+                                100,
+                            )}%`
+                          : '未知'}
+                      </div>
+                      <div className="stat-label">
+                        {usageData.reportedCacheCalls > 0
+                          ? `缓存命中 ${(usageData.totalCachedTokens / 1000).toFixed(1)}k`
+                          : '服务商未报告缓存'}
+                      </div>
+                    </div>
+                    <div className="stat-tile">
+                      <div className="stat-num">
+                        {usageData.avgTtftMs !== null ? `${usageData.avgTtftMs}ms` : '—'}
+                      </div>
+                      <div className="stat-label">平均首字延迟 (TTFT)</div>
+                    </div>
+                  </div>
+
+                  <div className="stack" style={{ gap: 6 }}>
+                    {usageData.records.map((rec) => (
+                      <div key={rec.id} className="card" style={{ padding: '8px 10px' }}>
+                        <div className="row-between" style={{ gap: 6 }}>
+                          <strong style={{ fontSize: 12 }}>
+                            {rec.stage}
+                            {rec.chapterNumber ? ` · 第${rec.chapterNumber}章` : ''}
+                          </strong>
+                          <span
+                            className={`badge ${
+                              rec.status === 'completed'
+                                ? 'badge-sage'
+                                : rec.status === 'cancelled'
+                                  ? 'badge-neutral'
+                                  : 'badge-vermilion'
+                            }`}
+                          >
+                            {rec.status === 'completed'
+                              ? '完成'
+                              : rec.status === 'cancelled'
+                                ? '取消'
+                                : '失败'}
+                          </span>
+                        </div>
+                        <div
+                          className="row-between"
+                          style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}
+                        >
+                          <span>
+                            {rec.modelName} · {(rec.durationMs / 1000).toFixed(1)}s
+                            {rec.ttftMs !== null && rec.ttftMs !== undefined
+                              ? `（首字 ${rec.ttftMs}ms）`
+                              : ''}
+                          </span>
+                          <span>
+                            {rec.inputTokens != null || rec.outputTokens != null
+                              ? `入 ${(rec.inputTokens ?? 0).toLocaleString()} / 出 ${(rec.outputTokens ?? 0).toLocaleString()}${
+                                  rec.cachedInputTokens
+                                    ? ` · 缓存 ${rec.cachedInputTokens.toLocaleString()}`
+                                    : ''
+                                }`
+                              : '未报告用量'}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

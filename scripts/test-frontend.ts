@@ -5,10 +5,13 @@ import { splitThinkContent, stripThinkTags } from '../src/utils/thinkFilter.ts';
 import {
   applyContinuationInsert,
   extractFollowingStopAnchor,
+  findMatchesAcrossChapters,
   findNonOverlappingMatches,
   isDividerOrHeadingLine,
   normalizeChineseParagraphIndent,
+  replaceAcrossEditableChapters,
 } from '../src/utils/editorHelpers.ts';
+import { buildParagraphDiff } from '../src/utils/diff.ts';
 import {
   extractContextWindowFromError,
   resolveContextWindow,
@@ -19,9 +22,31 @@ import {
   renameCharacterPreservingAliases,
 } from '../src/utils/castNormalizer.ts';
 import {
+  computeActionDiffPreviews,
   runAssistantActions,
   splitAssistantActionBlock,
 } from '../src/services/assistantActions.ts';
+import {
+  buildContextPinsSection,
+  estimateAssistantBudget,
+  executeAgentReadTools,
+  splitAssistantReadBlock,
+} from '../src/services/agentReadTools.ts';
+import {
+  formatChoiceSubmission,
+  splitAssistantChoiceBlock,
+} from '../src/utils/agentChoices.ts';
+import {
+  buildStoryBibleMarkdown,
+  groupItemsByVolume,
+  runBookHealthAudit,
+} from '../src/utils/bookInsights.ts';
+import {
+  BUILTIN_ANTI_AI_RULES,
+  formatAntiAiRulesForPrompt,
+  resolveEffectiveAntiAiRuleIds,
+  scanAntiAiSignals,
+} from '../src/utils/antiAiRules.ts';
 import {
   extractMustAppearMarkers,
   filterThreadsForDraftContext,
@@ -516,4 +541,566 @@ test('fieldCandidates extracts clean inkwell-field candidates, supports autoAppl
   // Meta conversational confirmations must never be treated as pasteable field prose
   assert.equal(isConversationalMetaReply('已将方案一写入「张岚 · 简介」。如需微调措辞，随时说。'), true);
   assert.equal(isConversationalMetaReply('他以孤剑对抗一个时代，只求古道重光，从不提自己的归宿。'), false);
+});
+
+test('editorHelpers cross-chapter search & replace protects finalized snapshots', () => {
+  const chapters = [
+    {
+      chapterNumber: 3,
+      title: '钟声',
+      status: 'draft' as const,
+      content: '　　林砚听见雾钟在远处响起，雾钟声久久不散。',
+    },
+    {
+      chapterNumber: 1,
+      title: '初雾',
+      status: 'finalized' as const,
+      content: '　　码头上的雾钟已经锈蚀多年。',
+    },
+    {
+      chapterNumber: 2,
+      title: '旧账',
+      status: 'reopened' as const,
+      content: '　　账簿里只写着雾钟二字。',
+    },
+  ];
+
+  const found = findMatchesAcrossChapters(chapters, '雾钟');
+  assert.equal(found.matches.length, 4);
+  assert.equal(found.matchedChapters, 3);
+  assert.equal(found.editableMatchCount, 3);
+  assert.equal(found.editableChapterCount, 2);
+  assert.equal(found.finalizedMatchCount, 1);
+  assert.equal(found.finalizedChapterCount, 1);
+  // Sorted ascending by chapterNumber
+  assert.equal(found.matches[0].chapterNumber, 1);
+  assert.equal(found.matches[1].chapterNumber, 2);
+  assert.equal(found.matches[2].chapterNumber, 3);
+
+  const replaced = replaceAcrossEditableChapters(chapters, '雾钟', '潮钟');
+  assert.equal(replaced.totalReplaced, 3);
+  assert.equal(replaced.updatedChapterCount, 2);
+  assert.equal(replaced.skippedFinalizedChapters, 1);
+  assert.equal(replaced.skippedFinalizedMatches, 1);
+  assert.ok(replaced.updatedChapters.every((u) => u.chapterNumber !== 1));
+  const ch3 = replaced.updatedChapters.find((u) => u.chapterNumber === 3);
+  assert.equal(ch3?.content, '　　林砚听见潮钟在远处响起，潮钟声久久不散。');
+});
+
+test('buildParagraphDiff detects changed, added, removed, and unchanged paragraphs for version comparison', () => {
+  const hist = '　　第一段未变。\n\n　　第二段旧文案。\n\n　　第三段将被删除。';
+  const curr = '　　第一段未变。\n\n　　第二段新文案。';
+  const blocks = buildParagraphDiff(hist, curr);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0].kind, 'same');
+  assert.equal(blocks[1].kind, 'changed');
+  assert.equal(blocks[1].original, '第二段旧文案。');
+  assert.equal(blocks[1].revised, '第二段新文案。');
+  assert.equal(blocks[2].kind, 'removed');
+});
+
+test('agentChoices parses interactive suggestion cards, hides streaming blocks, and formats custom other answers', () => {
+  const raw = [
+    '这里有两条推进路线：',
+    '```inkwell-choices',
+    JSON.stringify({
+      question: '下一场戏你想怎么推进？',
+      multiSelect: true,
+      options: [
+        { label: '当面对峙', description: '用怀表编号试探周姨', recommended: true },
+        { label: '暗中尾随', description: '先不打草惊蛇' },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = splitAssistantChoiceBlock(raw, false);
+  assert.equal(parsed.displayText, '这里有两条推进路线：');
+  assert.equal(parsed.pendingChoiceBlock, false);
+  assert.ok(parsed.choicePrompt);
+  assert.equal(parsed.choicePrompt.allowOther, true);
+  assert.equal(parsed.choicePrompt.options.length, 2);
+  assert.equal(parsed.choicePrompt.options[0].recommended, true);
+
+  // Streaming unclosed block must stay hidden
+  const streaming = splitAssistantChoiceBlock('正文\n```inkwell-choices\n{"question":"', true);
+  assert.equal(streaming.displayText, '正文');
+  assert.equal(streaming.pendingChoiceBlock, true);
+
+  // Format combined selection + custom other text
+  const combined = formatChoiceSubmission(
+    parsed.choicePrompt,
+    [parsed.choicePrompt.options[0].id],
+    '同时让钟声恰好响起打断对话',
+  );
+  assert.ok(combined.replyText.includes('「当面对峙」'));
+  assert.ok(combined.replyText.includes('其它补充：同时让钟声恰好响起打断对话'));
+
+  // Format standalone other text
+  const otherOnly = formatChoiceSubmission(parsed.choicePrompt, [], '直接切到码头雨夜');
+  assert.equal(otherOnly.replyText, '其它答案：直接切到码头雨夜');
+});
+
+test('agentReadTools enforces anti-spoiler boundaries, reference isolation, and later-thread stripping', async () => {
+  const raw = [
+    '我先查阅一下前文与角色状态。',
+    '```inkwell-read',
+    JSON.stringify({
+      calls: [
+        { tool: 'read_chapter', chapterNumber: 5 },
+        { tool: 'search_knowledge', query: '雾钟' },
+        { tool: 'get_character_state', name: '林砚', asOfChapter: 2 },
+        { tool: 'list_threads', filter: 'open', currentChapter: 2 },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = splitAssistantReadBlock(raw, false);
+  assert.equal(parsed.calls.length, 4);
+  assert.equal(parsed.displayText, '我先查阅一下前文与角色状态。');
+
+  const sampleBook = {
+    id: 'b1',
+    title: '雾城钟声',
+    subtitle: '',
+    coverTone: 'slate' as const,
+    updatedAt: '',
+    setup: {
+      genre: '悬疑',
+      audience: '',
+      writingLanguage: 'zh' as const,
+      targetChapters: 20,
+      wordsPerChapter: 3000,
+      logline: '旧梗概',
+      styleNotes: '',
+      mustAppearRules: '',
+    },
+    storySecrets: [
+      {
+        id: 'sec1',
+        title: '真凶身份',
+        fact: '周姨篡改了潮汐表',
+        visibility: 'restricted' as const,
+        revealChapter: 2,
+        knownBy: {},
+      },
+    ],
+    architecture: {
+      premise: '旧前提',
+      premiseConfirmed: true,
+      worldview: '',
+      worldviewConfirmed: false,
+      outline: '',
+      outlineConfirmed: false,
+      suggestions: [],
+    },
+    characters: [
+      {
+        id: 'c1',
+        name: '林砚',
+        role: '主角' as const,
+        aliases: ['小林'],
+        summary: '修表匠',
+        traits: '谨慎',
+        background: '',
+        alive: true,
+        timeline: [
+          {
+            id: 't1',
+            effectiveChapter: 1,
+            location: '钟表铺',
+            physicalState: '良好',
+            mentalState: '起疑',
+            summary: '拿到旧怀表',
+            source: 'author' as const,
+          },
+        ],
+        relations: [],
+      },
+    ],
+    characterProposals: [],
+    threads: [
+      {
+        id: 'th1',
+        title: '远期幕后黑手',
+        kind: 'foreshadow' as const,
+        description: '隐藏描述',
+        authorIntent: '绝密导演意图',
+        scheduleKind: 'later' as const,
+        seededChapter: 1,
+        dueChapter: 15,
+        status: 'seeded' as const,
+      },
+      {
+        id: 'th2',
+        title: '失踪账簿',
+        kind: 'main' as const,
+        description: '寻找潮汐账簿',
+        scheduleKind: 'now' as const,
+        seededChapter: 1,
+        dueChapter: 3,
+        status: 'active' as const,
+      },
+    ],
+    blueprints: [],
+    blueprintSuggestions: [],
+    chapters: [
+      {
+        id: 'ch5',
+        chapterNumber: 5,
+        title: '未来真相',
+        status: 'finalized' as const,
+        content: 'FUTURE_SPOILER_SECRET',
+        summary: '',
+        updatedAt: '',
+        reviews: [],
+        annotations: [],
+        versions: [],
+      },
+    ],
+    trash: [],
+    knowledge: [
+      {
+        id: 'k1',
+        title: '港口志.md',
+        materialRole: 'author-material' as const,
+        content: '雾钟建于1920年',
+        chunks: ['雾钟建于1920年'],
+        updatedAt: '',
+      },
+      {
+        id: 'k2',
+        title: '参考书.md',
+        materialRole: 'reference' as const,
+        content: 'REF_FORBIDDEN_雾钟',
+        chunks: ['REF_FORBIDDEN_雾钟'],
+        updatedAt: '',
+      },
+    ],
+    referenceArchives: [],
+  };
+
+  const res = await executeAgentReadTools(parsed.calls, sampleBook, 2);
+  assert.equal(res.traces.length, 4);
+  // Future finalized chapter must be blocked
+  assert.ok(!res.observationText.includes('FUTURE_SPOILER_SECRET'));
+  assert.ok(res.observationText.includes('防剧透'));
+  // Author material included, reference shelf hard excluded
+  assert.ok(res.observationText.includes('雾钟建于1920年'));
+  assert.ok(!res.observationText.includes('REF_FORBIDDEN'));
+  // Epistemic guard: revealChapter reached does NOT grant character knowledge
+  assert.ok(res.observationText.includes('未知秘密（严禁泄露给该角色）：真凶身份'));
+  // Later thread without prior evidence must strip title & authorIntent
+  assert.ok(!res.observationText.includes('远期幕后黑手'));
+  assert.ok(!res.observationText.includes('绝密导演意图'));
+  assert.ok(res.observationText.includes('失踪账簿'));
+
+  // Context pins & token budget
+  const pinsText = buildContextPinsSection(
+    sampleBook,
+    [{ id: 'p1', kind: 'knowledge', refId: 'k1', label: '港口志.md' }],
+    2,
+  );
+  assert.ok(pinsText.includes('雾钟建于1920年'));
+  const budget = estimateAssistantBudget({
+    book: sampleBook,
+    includeContext: true,
+    historyCount: 2,
+    historyChars: 400,
+    pinsText,
+    inputText: '帮我分析',
+    modelWindow: 64000,
+  });
+  assert.equal(budget.level, 'ok');
+  assert.ok(budget.estimatedTokens > 0);
+
+  // Action pre-execution FieldDiff previews
+  const diffs = computeActionDiffPreviews(
+    [
+      {
+        id: 'a1',
+        type: 'update_setup',
+        label: '更新设定',
+        params: { logline: '新梗概' },
+        status: 'pending',
+      },
+      {
+        id: 'a2',
+        type: 'update_character',
+        label: '更新角色',
+        params: { name: '林砚', summary: '资深修表匠' },
+        status: 'pending',
+      },
+    ],
+    [sampleBook],
+    'b1',
+  );
+  assert.equal(diffs.a1?.[0]?.oldText, '旧梗概');
+  assert.equal(diffs.a1?.[0]?.newText, '新梗概');
+  assert.equal(diffs.a2?.[0]?.oldText, '修表匠');
+  assert.equal(diffs.a2?.[0]?.newText, '资深修表匠');
+});
+
+test('bookInsights groups volumes, detects health conflicts, and exports Story Bible markdown', () => {
+  const volumes = [
+    { id: 'v1', title: '第一卷 · 雾起', startChapter: 1, endChapter: 2 },
+    { id: 'v2', title: '第二卷 · 潮落', startChapter: 3, endChapter: 5 },
+  ];
+  const grouped = groupItemsByVolume(
+    [{ chapterNumber: 1 }, { chapterNumber: 3 }, { chapterNumber: 7 }],
+    volumes,
+  );
+  assert.ok(grouped);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0].items.length, 1);
+  assert.equal(grouped[1].items.length, 1);
+  assert.equal(grouped[2].volume, null);
+  assert.equal(grouped[2].items[0].chapterNumber, 7);
+  assert.equal(groupItemsByVolume([{ chapterNumber: 1 }], []), null);
+
+  const book = {
+    id: 'b-p2',
+    title: '雾城钟声',
+    subtitle: '潮汐悬疑',
+    coverTone: 'slate' as const,
+    createdAt: '',
+    updatedAt: '',
+    volumes,
+    setup: {
+      genre: '悬疑',
+      audience: '成年读者',
+      writingLanguage: 'zh' as const,
+      targetChapters: 10,
+      wordsPerChapter: 3000,
+      logline: '港口老城的潮汐秘密',
+      styleNotes: '冷峻克制',
+      mustAppearRules: '',
+    },
+    storySecrets: [
+      {
+        id: 's1',
+        title: '铜钟暗格',
+        fact: '暗格里藏着假账簿',
+        visibility: 'restricted' as const,
+        revealChapter: 2,
+        knownBy: {},
+      },
+    ],
+    architecture: {
+      premise: '父辈旧案',
+      premiseConfirmed: true,
+      worldview: '1930年代雾港',
+      worldviewConfirmed: true,
+      outline: '三幕推进',
+      outlineConfirmed: true,
+      suggestions: [],
+    },
+    characters: [
+      {
+        id: 'c-dead',
+        name: '林老',
+        role: '核心配角' as const,
+        aliases: [],
+        summary: '老钟表匠',
+        traits: '',
+        background: '',
+        alive: false,
+        deathChapter: 1,
+        timeline: [],
+        relations: [],
+      },
+    ],
+    characterProposals: [],
+    threads: [
+      {
+        id: 'th-over',
+        title: '失踪怀表',
+        kind: 'foreshadow' as const,
+        description: '表盖编号不明',
+        scheduleKind: 'now' as const,
+        seededChapter: 1,
+        dueChapter: 2,
+        status: 'active' as const,
+      },
+      {
+        id: 'th-far',
+        title: '越界线索',
+        kind: 'subplot' as const,
+        description: '超出目标章数',
+        scheduleKind: 'now' as const,
+        seededChapter: 1,
+        dueChapter: 15,
+        status: 'seeded' as const,
+      },
+    ],
+    blueprints: [
+      {
+        chapterNumber: 3,
+        title: '空蓝图章',
+        goal: '',
+        conflict: '',
+        turningPoint: '',
+        hook: '',
+        characterIds: ['c-dead'],
+        notes: '',
+        warnings: [],
+      },
+    ],
+    blueprintSuggestions: [],
+    chapters: [
+      {
+        id: 'ch3',
+        chapterNumber: 3,
+        title: '空蓝图章',
+        status: 'draft' as const,
+        content: '　　已有正文内容。',
+        summary: '',
+        updatedAt: '',
+        reviews: [],
+        annotations: [],
+        versions: [],
+      },
+    ],
+    trash: [],
+    knowledge: [],
+    referenceArchives: [],
+  };
+
+  const findings = runBookHealthAudit(book);
+  const kinds = new Set(findings.map((f) => f.kind));
+  assert.ok(kinds.has('dead-in-blueprint'));
+  assert.ok(kinds.has('overdue-thread'));
+  assert.ok(kinds.has('thread-beyond-target'));
+  assert.ok(kinds.has('unrevealed-secret'));
+  assert.ok(kinds.has('empty-blueprint'));
+
+  const bible = buildStoryBibleMarkdown(book);
+  assert.ok(bible.includes('# 《雾城钟声》作品设定圣经'));
+  assert.ok(bible.includes('第一卷 · 雾起'));
+  assert.ok(bible.includes('林老'));
+  assert.ok(bible.includes('铜钟暗格'));
+  assert.ok(bible.includes('失踪怀表'));
+});
+
+test('antiAiRules resolves defaults, formats zh/en prompt constraints, and scans AI-cliche signals', () => {
+  const defaultIds = resolveEffectiveAntiAiRuleIds(undefined);
+  assert.equal(defaultIds.length, BUILTIN_ANTI_AI_RULES.filter((r) => r.defaultEnabled).length);
+  assert.ok(defaultIds.includes('no-cliche-phrases'));
+
+  // Explicit empty array means author intentionally disabled all rules
+  assert.deepEqual(resolveEffectiveAntiAiRuleIds([]), []);
+
+  const zhPrompt = formatAntiAiRulesForPrompt(defaultIds, 'zh');
+  assert.ok(zhPrompt.includes('去 AI 味表达约束'));
+  assert.ok(zhPrompt.includes('高频 AI 模板表达'));
+
+  const enPrompt = formatAntiAiRulesForPrompt(['no-cliche-phrases', 'no-empty-emotion'], 'en');
+  assert.ok(enPrompt.includes('Expression & Anti-AI Voice Constraints'));
+
+  const sampleProse =
+    '　　他眼中闪过一丝冷意，嘴角勾起一抹弧度。空气仿佛凝固，他心中涌起一阵难以言喻的情绪，命运的齿轮悄然转动。';
+  const signals = scanAntiAiSignals(sampleProse);
+  assert.ok(signals.length >= 4);
+  assert.ok(signals.some((h) => h.phrase === '眼中闪过一丝'));
+  assert.ok(signals.some((h) => h.phrase === '空泛情绪直说'));
+
+  const cleanSignals = scanAntiAiSignals('　　他放下茶杯，指节在木桌上敲了两下，没再说话。');
+  assert.equal(cleanSignals.length, 0);
+});
+
+test('S8 Fact Ledger & Key Items integrate into health audit and Story Bible export', () => {
+  const book = {
+    id: 'b-s8',
+    title: '青铜密卷',
+    subtitle: '',
+    coverTone: 'forest' as const,
+    createdAt: '',
+    updatedAt: '',
+    volumes: [],
+    setup: {
+      genre: '悬疑',
+      audience: '',
+      writingLanguage: 'zh' as const,
+      targetChapters: 12,
+      wordsPerChapter: 3000,
+      logline: '',
+      styleNotes: '',
+      mustAppearRules: '',
+    },
+    storySecrets: [],
+    architecture: {
+      premise: '',
+      premiseConfirmed: false,
+      worldview: '',
+      worldviewConfirmed: false,
+      outline: '',
+      outlineConfirmed: false,
+      suggestions: [],
+    },
+    characters: [],
+    characterProposals: [],
+    threads: [],
+    factLedger: [
+      {
+        id: 'f1',
+        chapterNumber: 1,
+        category: 'event' as const,
+        text: '主角在旧书铺买下青铜印章',
+        source: 'author' as const,
+        confirmed: true,
+        updatedAt: '',
+      },
+      {
+        id: 'f2',
+        chapterNumber: 2,
+        category: 'state_changed' as const,
+        text: '第2章定稿派生：左手虎口划伤',
+        source: 'derived' as const,
+        confirmed: false,
+        updatedAt: '',
+      },
+    ],
+    keyItems: [
+      {
+        id: 'item1',
+        name: '青铜渡船票',
+        category: 'item' as const,
+        holderName: '沈砚',
+        status: 'consumed' as const,
+        introducedChapter: 1,
+        lastChangedChapter: 2,
+        summary: '一次性渡河凭证，第2章过河时已焚毁',
+      },
+    ],
+    blueprints: [
+      {
+        chapterNumber: 4,
+        title: '夜渡黑河',
+        goal: '出示青铜渡船票登船',
+        conflict: '船夫起疑',
+        turningPoint: '亮出印记',
+        hook: '对岸灯灭',
+        characterIds: [],
+        notes: '',
+        warnings: [],
+      },
+    ],
+    blueprintSuggestions: [],
+    chapters: [],
+    trash: [],
+    knowledge: [],
+    referenceArchives: [],
+  };
+
+  const findings = runBookHealthAudit(book);
+  const kinds = new Set(findings.map((f) => f.kind));
+  assert.ok(kinds.has('consumed-item-in-blueprint'));
+  assert.ok(kinds.has('unconfirmed-facts'));
+
+  const bible = buildStoryBibleMarkdown(book);
+  assert.ok(bible.includes('已确认不可逆事实账本'));
+  assert.ok(bible.includes('主角在旧书铺买下青铜印章'));
+  assert.ok(bible.includes('关键器物与资源流向'));
+  assert.ok(bible.includes('青铜渡船票'));
 });

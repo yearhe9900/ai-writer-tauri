@@ -27,6 +27,7 @@ import { countChineseAndWords, formatShortDate } from '../utils/format';
 import { selectStyleSamplesByQuantile } from '../utils/styleSample';
 import { BookCoverArt } from '../components/BookCoverArt';
 import { GenreSelect } from '../components/GenreSelect';
+import { TrialSceneModal } from '../components/TrialSceneModal';
 import { useT } from '../i18n';
 
 const COVER_TONES: Array<{ key: BookProject['coverTone']; label: string }> = [
@@ -42,6 +43,7 @@ export function LibraryView() {
     settings,
     openBook,
     createBook,
+    updateSetup,
     importNovelWithIntent,
     setCoverModalBookId,
     setExportModalOpen,
@@ -60,6 +62,9 @@ export function LibraryView() {
   const [selectedId, setSelectedId] = useState<string>(books[0]?.id ?? '');
   const [createOpen, setCreateOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [trialOpen, setTrialOpen] = useState(false);
+  const [pendingTrialStyle, setPendingTrialStyle] = useState('');
+  const [pendingTrialIdea, setPendingTrialIdea] = useState('');
 
   const [newTitle, setNewTitle] = useState('');
   const [newSub, setNewSub] = useState('');
@@ -193,7 +198,7 @@ export function LibraryView() {
                 </div>
                 <div className="library-start-title">导入原稿 / 拆书学习</div>
                 <div className="library-start-desc">
-                  支持 .txt / .md / .epub 导入续写，或将参考书硬隔离提取脱敏文风。
+                  支持 .txt / .md / .epub 导入续写，或独立拆解参考书的叙事与文风特点。
                 </div>
                 <div className="library-start-cta">
                   选择文档导入
@@ -206,19 +211,27 @@ export function LibraryView() {
               <div className="library-empty-pillars">
                 <span className="library-pillar-item">
                   <HardDrive size={13} />
-                  本机 SQLite 离线存储
+                  本机离线私密存储
                 </span>
                 <span className="library-pillar-item">
                   <Lock size={13} />
-                  视角信息差防剧透
+                  严守角色视角边界
                 </span>
                 <span className="library-pillar-item">
                   <GitBranch size={13} />
-                  段落级差异修稿闭环
+                  逐段对比安心精修
                 </span>
               </div>
 
               <div className="library-empty-utils">
+                <button
+                  type="button"
+                  className="library-util-link"
+                  onClick={() => setTrialOpen(true)}
+                >
+                  <Sparkles size={13} />
+                  立项前试写一段
+                </button>
                 <button
                   type="button"
                   className={`library-status-pill ${defaultModel ? 'ready' : 'pending'}`}
@@ -252,6 +265,10 @@ export function LibraryView() {
                 <p className="library-sub">{t('librarySub')}</p>
               </div>
               <div className="row">
+                <button className="btn" onClick={() => setTrialOpen(true)}>
+                  <Sparkles size={15} />
+                  立项前试写
+                </button>
                 <button className="btn" onClick={() => setImportOpen(true)}>
                   <FileUp size={15} />
                   {t('importBtn')}
@@ -521,6 +538,32 @@ export function LibraryView() {
               </button>
             </div>
             <div className="modal-body stack">
+              {(pendingTrialStyle || pendingTrialIdea) && (
+                <div
+                  className="row-between"
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                    fontSize: 12,
+                    gap: 8,
+                  }}
+                >
+                  <span>已带入试写手感与构思，建书后将自动填入梗概与文风约束。</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                    onClick={() => {
+                      setPendingTrialStyle('');
+                      setPendingTrialIdea('');
+                    }}
+                  >
+                    清除
+                  </button>
+                </div>
+              )}
               <div>
                 <label className="field-label">书名</label>
                 <input
@@ -593,7 +636,7 @@ export function LibraryView() {
                 className="btn btn-primary"
                 disabled={!newTitle.trim()}
                 onClick={() => {
-                  createBook({
+                  const createdId = createBook({
                     title: newTitle,
                     subtitle: newSub,
                     genre: newGenre,
@@ -601,6 +644,14 @@ export function LibraryView() {
                     wordsPerChapter: newWords,
                     coverTone: newTone,
                   });
+                  if (pendingTrialIdea || pendingTrialStyle) {
+                    updateSetup(createdId, {
+                      ...(pendingTrialIdea ? { logline: pendingTrialIdea } : {}),
+                      ...(pendingTrialStyle ? { styleNotes: pendingTrialStyle } : {}),
+                    });
+                    setPendingTrialIdea('');
+                    setPendingTrialStyle('');
+                  }
                   setCreateOpen(false);
                 }}
               >
@@ -787,12 +838,23 @@ export function LibraryView() {
                   setImportOpen(false);
                 }}
               >
-                开始执行（Mock）
+                开始导入
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <TrialSceneModal
+        open={trialOpen}
+        onClose={() => setTrialOpen(false)}
+        onAdoptAndCreate={(preset) => {
+          setPendingTrialIdea(preset.idea);
+          setPendingTrialStyle(preset.styleNotes);
+          setTrialOpen(false);
+          setCreateOpen(true);
+        }}
+      />
     </div>
   );
 }

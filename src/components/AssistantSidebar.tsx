@@ -3,6 +3,8 @@ import {
   AlertCircle,
   ArrowLeft,
   ArrowUpRight,
+  AtSign,
+  BookMarked,
   BookOpen,
   Brain,
   Check,
@@ -10,25 +12,46 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileText,
+  GitBranch,
   ListChecks,
   Play,
   RotateCcw,
   RotateCw,
+  Search,
   Send,
   Settings,
   Sparkles,
   Square,
   Trash2,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
-import { AssistantMessage, WorkspaceStage } from '../types/novel';
-import { splitAssistantActionBlock } from '../services/assistantActions';
+import {
+  AssistantChoicePrompt,
+  AssistantContextPin,
+  AssistantMessage,
+  AssistantToolTrace,
+  BookProject,
+  WorkspaceStage,
+} from '../types/novel';
+import {
+  computeActionDiffPreviews,
+  splitAssistantActionBlock,
+} from '../services/assistantActions';
+import {
+  buildContextPinsSection,
+  estimateAssistantBudget,
+  splitAssistantReadBlock,
+} from '../services/agentReadTools';
+import { splitAssistantChoiceBlock } from '../utils/agentChoices';
 import { isConversationalMetaReply, splitFieldCandidateBlocks } from '../utils/fieldCandidates';
 import { splitThinkContent } from '../utils/thinkFilter';
 import { countChineseAndWords } from '../utils/format';
 import { CustomSelect } from './CustomSelect';
+import { FieldDiff } from './FieldDiff';
 import { MarkdownContent } from './MarkdownContent';
 import { useT } from '../i18n';
 
@@ -86,15 +109,205 @@ function ThinkCollapse({
   );
 }
 
+function ToolTracesCollapse({ traces }: { traces: AssistantToolTrace[] }) {
+  const [open, setOpen] = useState(false);
+  if (traces.length === 0) return null;
+  return (
+    <div className="assistant-tool-box">
+      <button
+        type="button"
+        className="assistant-tool-toggle"
+        onClick={() => setOpen((v) => !v)}
+      >
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <Search size={12} />
+        <span>
+          已自动查阅全书资料（{traces.length} 项）· {open ? '收起' : '展开'}
+        </span>
+      </button>
+      {open && (
+        <div className="assistant-tool-list">
+          {traces.map((tr) => (
+            <div key={tr.id} className="assistant-tool-row">
+              <div className="row-between" style={{ gap: 6 }}>
+                <strong style={{ fontSize: 11.5 }}>{tr.label}</strong>
+                <span className="badge badge-neutral" style={{ fontSize: 10 }}>
+                  {tr.summary}
+                </span>
+              </div>
+              {tr.outputPreview && (
+                <div className="assistant-tool-preview">{tr.outputPreview}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AssistantChoiceCard({
+  choices,
+  disabled,
+  onSubmit,
+}: {
+  choices: AssistantChoicePrompt;
+  disabled: boolean;
+  onSubmit: (selectedIds: string[], otherText: string) => void;
+}) {
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [otherText, setOtherText] = useState('');
+
+  if (choices.submittedAt) {
+    return (
+      <div className="assistant-choice-card is-submitted">
+        <div className="assistant-choice-submitted-head">
+          <CheckCircle2 size={13} style={{ color: 'var(--sage)', flexShrink: 0 }} />
+          <strong>{choices.question}</strong>
+        </div>
+        <div className="assistant-choice-submitted-body">
+          {choices.submittedLabels && choices.submittedLabels.length > 0 && (
+            <div className="row" style={{ flexWrap: 'wrap', gap: 5 }}>
+              {choices.submittedLabels.map((lbl) => (
+                <span key={lbl} className="badge badge-sage">
+                  {lbl}
+                </span>
+              ))}
+            </div>
+          )}
+          {choices.submittedOtherText && (
+            <div className="assistant-choice-submitted-other">
+              其它答案：{choices.submittedOtherText}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const toggleOption = (optId: string) => {
+    if (disabled) return;
+    if (choices.multiSelect) {
+      setSelectedIds((prev) =>
+        prev.includes(optId) ? prev.filter((id) => id !== optId) : [...prev, optId],
+      );
+    } else {
+      setSelectedIds((prev) => (prev.includes(optId) ? [] : [optId]));
+    }
+  };
+
+  const canSubmit = !disabled && (selectedIds.length > 0 || otherText.trim().length > 0);
+
+  const handleSubmit = () => {
+    if (!canSubmit) return;
+    onSubmit(selectedIds, otherText);
+  };
+
+  return (
+    <div className="assistant-choice-card">
+      <div className="assistant-choice-header">
+        <span className="row" style={{ gap: 6, minWidth: 0 }}>
+          <Sparkles size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+          <strong className="assistant-choice-question">{choices.question}</strong>
+        </span>
+        <span className="badge badge-neutral" style={{ flexShrink: 0 }}>
+          {choices.multiSelect ? '可多选' : '单选'}
+        </span>
+      </div>
+
+      <div className="assistant-choice-options">
+        {choices.options.map((opt) => {
+          const isSelected = selectedIds.includes(opt.id);
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              disabled={disabled}
+              className={`assistant-choice-option ${isSelected ? 'is-selected' : ''}`}
+              onClick={() => toggleOption(opt.id)}
+            >
+              <span
+                className={`assistant-choice-indicator ${choices.multiSelect ? 'is-multi' : ''} ${isSelected ? 'is-selected' : ''}`}
+              >
+                {isSelected && <Check size={10} />}
+              </span>
+              <span className="assistant-choice-opt-text">
+                <span className="assistant-choice-opt-title">
+                  <span>{opt.label}</span>
+                  {opt.recommended && (
+                    <span className="badge badge-accent" style={{ fontSize: 10, padding: '0 5px' }}>
+                      推荐
+                    </span>
+                  )}
+                </span>
+                {opt.description && (
+                  <span className="assistant-choice-opt-desc">{opt.description}</span>
+                )}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {choices.allowOther !== false && (
+        <div className="assistant-choice-other-wrap">
+          <label className="assistant-choice-other-label">其它答案</label>
+          <input
+            type="text"
+            className="input assistant-choice-other-input"
+            disabled={disabled}
+            placeholder={choices.otherPlaceholder || '输入其它答案、自定义方向或补充要求…'}
+            value={otherText}
+            onChange={(e) => setOtherText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+          />
+        </div>
+      )}
+
+      <div className="assistant-choice-footer">
+        <span className="assistant-choice-hint">
+          可点选建议或直接填写「其它答案」
+        </span>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          style={{ height: 25, padding: '0 10px', fontSize: 11.5 }}
+          disabled={!canSubmit}
+          onClick={handleSubmit}
+        >
+          <Send size={11} />
+          发送选择
+        </button>
+      </div>
+    </div>
+  );
+}
+
 interface MessageRowProps {
   msg: AssistantMessage;
   threadKey: string;
+  books: BookProject[];
+  activeBookId: string | null;
   isPureFieldMode: boolean;
+  isCharacterChatMode?: boolean;
+  isStreamingGlobal: boolean;
   copiedId: string | null;
   fieldApplyLabel?: string;
   onApplyField?: (text: string) => void;
+  onSaveCharacterDirective?: (text: string) => void;
   onApplyCandidate: (threadKey: string, messageId: string, candidateId: string) => void;
   onUndoCandidate: (threadKey: string, messageId: string, candidateId: string) => void;
+  onSubmitChoice: (
+    threadKey: string,
+    messageId: string,
+    selectedIds: string[],
+    otherText: string,
+  ) => void;
   onCopy: (id: string, text: string) => void;
   onStop: () => void;
   onExecuteActions: (threadKey: string, messageId: string) => void;
@@ -106,12 +319,18 @@ interface MessageRowProps {
 const AssistantMessageRow = React.memo(function AssistantMessageRow({
   msg,
   threadKey,
+  books,
+  activeBookId,
   isPureFieldMode,
+  isCharacterChatMode,
+  isStreamingGlobal,
   copiedId,
   fieldApplyLabel,
   onApplyField,
+  onSaveCharacterDirective,
   onApplyCandidate,
   onUndoCandidate,
+  onSubmitChoice,
   onCopy,
   onStop,
   onExecuteActions,
@@ -119,18 +338,36 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
   onUndoActions,
   onOpenBook,
 }: MessageRowProps) {
+  const [showDiffs, setShowDiffs] = useState(true);
   const isAi = msg.role === 'assistant';
   const msgStreaming = msg.status === 'streaming';
   const thinkSplit = isAi ? splitThinkContent(msg.content, msgStreaming) : null;
-  const actionSplit = isAi ? splitAssistantActionBlock(thinkSplit?.visible ?? '') : null;
+  const readSplit = isAi ? splitAssistantReadBlock(thinkSplit?.visible ?? '', msgStreaming) : null;
+  const actionSplit = isAi ? splitAssistantActionBlock(readSplit?.displayText ?? '') : null;
+  const choiceSplit =
+    isAi && !isPureFieldMode
+      ? splitAssistantChoiceBlock(actionSplit?.displayText ?? '', msgStreaming)
+      : null;
   const fieldSplit =
     isAi && isPureFieldMode
       ? splitFieldCandidateBlocks(actionSplit?.displayText ?? '', msgStreaming)
       : null;
   const visibleContent = isAi
-    ? (fieldSplit ? fieldSplit.displayText : (actionSplit?.displayText ?? ''))
+    ? fieldSplit
+      ? fieldSplit.displayText
+      : choiceSplit
+        ? choiceSplit.displayText
+        : (actionSplit?.displayText ?? '')
     : msg.content;
   const hasPendingActions = Boolean(msg.actions?.some((a) => a.status === 'pending'));
+  const pendingActionDiffs = useMemo(
+    () =>
+      hasPendingActions && msg.actions
+        ? computeActionDiffPreviews(msg.actions, books, activeBookId)
+        : {},
+    [hasPendingActions, msg.actions, books, activeBookId],
+  );
+  const hasAnyActionDiff = Object.keys(pendingActionDiffs).length > 0;
   const candidates = msg.fieldCandidates ?? [];
   const allowFallbackApply =
     isPureFieldMode &&
@@ -144,6 +381,20 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
       className={`assistant-msg ${msg.role === 'user' ? 'assistant-msg-user' : 'assistant-msg-ai'}`}
     >
       <div className="assistant-bubble">
+        {!isAi && msg.contextPins && msg.contextPins.length > 0 && (
+          <div className="assistant-user-pins">
+            {msg.contextPins.map((pin) => (
+              <span key={pin.id} className="assistant-user-pin-chip">
+                @{pin.label}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {isAi && msg.toolTraces && msg.toolTraces.length > 0 && (
+          <ToolTracesCollapse traces={msg.toolTraces} />
+        )}
+
         {thinkSplit && (thinkSplit.thinking || thinkSplit.isThinkingNow) && (
           <ThinkCollapse
             thinking={thinkSplit.thinking}
@@ -158,13 +409,29 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
             <div className="assistant-msg-text">{visibleContent}</div>
           )
         ) : msgStreaming && !thinkSplit?.isThinkingNow ? (
-          <div className="assistant-thinking">正在思考并生成回复…</div>
+          <div className="assistant-thinking">
+            {msg.toolTraces?.length ? '已查阅资料，正在整理回复…' : '正在思考并生成回复…'}
+          </div>
         ) : null}
+
+        {readSplit?.pendingReadBlock && (
+          <div className="assistant-action-preparing">
+            <Search size={12} />
+            <span>正在查阅全书资料与视角边界…</span>
+          </div>
+        )}
 
         {actionSplit?.pendingActionBlock && (
           <div className="assistant-action-preparing">
             <Zap size={12} />
             <span>正在整理可执行的工作台操作…</span>
+          </div>
+        )}
+
+        {choiceSplit?.pendingChoiceBlock && (
+          <div className="assistant-action-preparing">
+            <Sparkles size={12} />
+            <span>正在整理建议选项与后续方向…</span>
           </div>
         )}
 
@@ -203,6 +470,16 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
               <strong>工作台操作（{msg.actions.length}）</strong>
             </span>
             <div className="row" style={{ gap: 6 }}>
+              {hasPendingActions && hasAnyActionDiff && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 24, padding: '0 6px', fontSize: 11 }}
+                  onClick={() => setShowDiffs((v) => !v)}
+                >
+                  {showDiffs ? '收起对比' : '变更对比'}
+                </button>
+              )}
               {hasPendingActions && (
                 <>
                   <button
@@ -239,53 +516,80 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
             </div>
           </div>
           <div className="assistant-actions-list">
-            {msg.actions.map((act) => (
-              <div key={act.id} className="assistant-action-row">
-                <div className="assistant-action-main">
-                  {act.status === 'done' && (
-                    <CheckCircle2 size={13} style={{ color: 'var(--sage)', flexShrink: 0 }} />
-                  )}
-                  {act.status === 'error' && (
-                    <AlertCircle size={13} style={{ color: 'var(--vermilion)', flexShrink: 0 }} />
-                  )}
-                  {act.status === 'reverted' && (
-                    <RotateCcw size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                  )}
-                  {(act.status === 'pending' || act.status === 'skipped') && (
-                    <Zap size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                  )}
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      className={`assistant-action-label ${act.status === 'reverted' ? 'is-reverted' : ''}`}
-                    >
-                      {act.label}
-                    </div>
-                    {act.resultMessage && (
-                      <div
-                        className={`assistant-action-detail ${act.status === 'error' ? 'is-error' : ''}`}
-                      >
-                        {act.resultMessage}
+            {msg.actions.map((act) => {
+              const diffs = act.status === 'pending' ? pendingActionDiffs[act.id] : undefined;
+              return (
+                <div key={act.id} className="assistant-action-row-wrap">
+                  <div className="assistant-action-row">
+                    <div className="assistant-action-main">
+                      {act.status === 'done' && (
+                        <CheckCircle2 size={13} style={{ color: 'var(--sage)', flexShrink: 0 }} />
+                      )}
+                      {act.status === 'error' && (
+                        <AlertCircle size={13} style={{ color: 'var(--vermilion)', flexShrink: 0 }} />
+                      )}
+                      {act.status === 'reverted' && (
+                        <RotateCcw size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                      )}
+                      {(act.status === 'pending' || act.status === 'skipped') && (
+                        <Zap size={12} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+                      )}
+                      <div style={{ minWidth: 0 }}>
+                        <div
+                          className={`assistant-action-label ${act.status === 'reverted' ? 'is-reverted' : ''}`}
+                        >
+                          {act.label}
+                        </div>
+                        {act.resultMessage && (
+                          <div
+                            className={`assistant-action-detail ${act.status === 'error' ? 'is-error' : ''}`}
+                          >
+                            {act.resultMessage}
+                          </div>
+                        )}
+                        {act.status === 'skipped' && (
+                          <div className="assistant-action-detail">已忽略</div>
+                        )}
                       </div>
-                    )}
-                    {act.status === 'skipped' && (
-                      <div className="assistant-action-detail">已忽略</div>
+                    </div>
+                    {act.status === 'done' && act.targetBookId && (
+                      <button
+                        type="button"
+                        className="assistant-action-jump"
+                        onClick={() => onOpenBook(act.targetBookId!, act.targetStage ?? 'setup')}
+                      >
+                        <span>查看</span>
+                        <ArrowUpRight size={11} />
+                      </button>
                     )}
                   </div>
+                  {showDiffs && diffs && diffs.length > 0 && (
+                    <div className="assistant-action-diffs">
+                      {diffs.map((d, dIdx) => (
+                        <FieldDiff
+                          key={`${act.id}-d-${dIdx}`}
+                          label={d.fieldLabel}
+                          oldText={d.oldText}
+                          newText={d.newText}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
-                {act.status === 'done' && act.targetBookId && (
-                  <button
-                    type="button"
-                    className="assistant-action-jump"
-                    onClick={() => onOpenBook(act.targetBookId!, act.targetStage ?? 'setup')}
-                  >
-                    <span>查看</span>
-                    <ArrowUpRight size={11} />
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
+      )}
+
+      {isAi && !msgStreaming && msg.choices && (
+        <AssistantChoiceCard
+          choices={msg.choices}
+          disabled={isStreamingGlobal}
+          onSubmit={(selectedIds, otherText) =>
+            onSubmitChoice(threadKey, msg.id, selectedIds, otherText)
+          }
+        />
       )}
 
       {candidates.length > 0 && (
@@ -361,6 +665,17 @@ const AssistantMessageRow = React.memo(function AssistantMessageRow({
                 <span>按此正文填入</span>
               </button>
             )}
+            {isCharacterChatMode && visibleContent && onSaveCharacterDirective && (
+              <button
+                type="button"
+                className="assistant-apply-btn"
+                title="把角色这轮表现出的语气或心理习惯沉淀为本书长期写作叮嘱"
+                onClick={() => onSaveCharacterDirective(visibleContent)}
+              >
+                <Sparkles size={11} />
+                <span>沉淀为写作叮嘱</span>
+              </button>
+            )}
             {visibleContent && (
               <button
                 type="button"
@@ -393,14 +708,18 @@ export function AssistantSidebar() {
     assistantAutoExecute,
     assistantModelId,
     assistantFieldTarget,
+    assistantContextPins,
     setAssistantOpen,
     setRunDrawerOpen,
     clearAssistantFieldTarget,
     setAssistantIncludeContext,
     setAssistantAutoExecute,
     setAssistantModelId,
+    addAssistantContextPin,
+    removeAssistantContextPin,
     clearAssistantThread,
     sendAssistantMessage,
+    submitAssistantChoice,
     executeAssistantMessageActions,
     undoAssistantMessageActions,
     dismissAssistantMessageActions,
@@ -412,6 +731,7 @@ export function AssistantSidebar() {
     continueRun,
     applyRecoveryCandidate,
     discardRecoveryCandidate,
+    addSteeringDirective,
     openBook,
     setSettingsOpen,
     pushToast,
@@ -419,6 +739,8 @@ export function AssistantSidebar() {
   const { t } = useT();
 
   const [input, setInput] = useState('');
+  const [atPickerOpen, setAtPickerOpen] = useState(false);
+  const [atQuery, setAtQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -427,6 +749,69 @@ export function AssistantSidebar() {
     () => books.find((b) => b.id === activeBookId) ?? null,
     [books, activeBookId],
   );
+  const activeModel = useMemo(() => {
+    if (assistantModelId) {
+      const m = settings.models.find((x) => x.id === assistantModelId);
+      if (m) return m;
+    }
+    return (
+      settings.models.find((x) => x.id === settings.defaultModelId) ??
+      settings.models[0] ??
+      null
+    );
+  }, [assistantModelId, settings.models, settings.defaultModelId]);
+  const mentionCandidates = useMemo<Array<Omit<AssistantContextPin, 'id'> & { sub: string }>>(() => {
+    if (!activeBook) return [];
+    const list: Array<Omit<AssistantContextPin, 'id'> & { sub: string }> = [];
+    activeBook.chapters
+      .filter((c) => !(c.status === 'finalized' && c.chapterNumber > activeChapterNumber))
+      .slice()
+      .sort((a, b) => a.chapterNumber - b.chapterNumber)
+      .forEach((ch) => {
+        list.push({
+          kind: 'chapter',
+          refId: String(ch.chapterNumber),
+          label: `第${ch.chapterNumber}章 · ${ch.title}`,
+          sub: ch.status === 'finalized' ? '定稿' : '草稿',
+        });
+      });
+    activeBook.characters.forEach((c) => {
+      list.push({
+        kind: 'character',
+        refId: c.id,
+        label: c.name,
+        sub: c.role,
+      });
+    });
+    activeBook.threads
+      .filter((th) => th.status !== 'resolved' && th.scheduleKind !== 'later')
+      .forEach((th) => {
+        list.push({
+          kind: 'thread',
+          refId: th.id,
+          label: th.title,
+          sub: `第${th.dueChapter}章到期`,
+        });
+      });
+    activeBook.knowledge
+      .filter((k) => k.materialRole === 'author-material')
+      .forEach((doc) => {
+        list.push({
+          kind: 'knowledge',
+          refId: doc.id,
+          label: doc.title,
+          sub: '创作资料',
+        });
+      });
+    const q = atQuery.trim().toLowerCase();
+    if (!q) return list.slice(0, 14);
+    return list
+      .filter(
+        (item) =>
+          item.label.toLowerCase().includes(q) || item.sub.toLowerCase().includes(q),
+      )
+      .slice(0, 14);
+  }, [activeBook, activeChapterNumber, atQuery]);
   const isRunMonitorMode = assistantFieldTarget?.mode === 'run-monitor';
   const monitoredRun = isRunMonitorMode
     ? runs.find((r) => r.id === assistantFieldTarget?.runId) ?? null
@@ -504,6 +889,46 @@ export function AssistantSidebar() {
     [undoAssistantMessageActions],
   );
 
+  const handleChoiceSubmit = useCallback(
+    (tk: string, mid: string, selectedIds: string[], otherText: string) => {
+      void submitAssistantChoice(tk, mid, selectedIds, otherText);
+    },
+    [submitAssistantChoice],
+  );
+
+  const contextBudget = useMemo(() => {
+    const historySlice = messages
+      .filter((m) => m.status !== 'error' && m.status !== 'streaming')
+      .slice(-12);
+    const historyChars = historySlice.reduce(
+      (sum, m) => sum + Math.min(2600, m.content.length),
+      0,
+    );
+    const pinsText = buildContextPinsSection(
+      activeBook ?? undefined,
+      assistantContextPins,
+      activeChapterNumber,
+    );
+    return estimateAssistantBudget({
+      book: activeBook ?? undefined,
+      includeContext: assistantIncludeContext && !isFieldMode,
+      historyCount: historySlice.length,
+      historyChars,
+      pinsText,
+      inputText: input,
+      modelWindow: activeModel?.contextWindow ?? 32768,
+    });
+  }, [
+    messages,
+    activeBook,
+    assistantContextPins,
+    activeChapterNumber,
+    assistantIncludeContext,
+    isFieldMode,
+    input,
+    activeModel?.contextWindow,
+  ]);
+
   if (!assistantOpen) return null;
 
   const modelOptions = [
@@ -523,11 +948,40 @@ export function AssistantSidebar() {
     const trimmed = input.trim();
     if (!trimmed || isStreaming) return;
     setInput('');
+    setAtPickerOpen(false);
+    setAtQuery('');
     void sendAssistantMessage(trimmed);
   };
 
+  const handleInputChange = (nextVal: string) => {
+    setInput(nextVal);
+    if (!activeBook || isFieldMode) return;
+    const atMatch = nextVal.match(/(?:^|\s)@([^\s@]{0,20})$/);
+    if (atMatch) {
+      setAtPickerOpen(true);
+      setAtQuery(atMatch[1]);
+    } else if (atPickerOpen && !nextVal.includes('@')) {
+      setAtPickerOpen(false);
+      setAtQuery('');
+    }
+  };
+
+  const handlePickMention = (item: Omit<AssistantContextPin, 'id'>) => {
+    addAssistantContextPin(item);
+    setInput((prev) => prev.replace(/(?:^|\s)@[^\s@]{0,20}$/, (m) => (m.startsWith(' ') ? ' ' : '')));
+    setAtPickerOpen(false);
+    setAtQuery('');
+    inputRef.current?.focus();
+  };
+
   const quickPrompts =
-    assistantFieldTarget?.mode === 'blueprint-check'
+    assistantFieldTarget?.mode === 'character-chat'
+      ? [
+          '你现在最放心不下的是什么？',
+          '如果有人当面拆穿你的伪装，你会怎么回？',
+          '聊聊你眼下对局势最真实的打算',
+        ]
+      : assistantFieldTarget?.mode === 'blueprint-check'
       ? [
           `重新全面检查所有章节蓝图的时间线与视角越界`,
           `按刚才的审查建议，帮我补全并写入第 ${assistantFieldTarget.focusChapterNumber ?? activeChapterNumber} 章蓝图`,
@@ -566,22 +1020,26 @@ export function AssistantSidebar() {
             <div className="assistant-title">
               {isRunMonitorMode
                 ? monitoredRun?.title ?? assistantFieldTarget?.fieldLabel ?? '运行任务详情'
-                : assistantFieldTarget?.mode === 'blueprint-check'
-                  ? '蓝图 AI 检查'
-                  : assistantFieldTarget?.mode === 'knowledge-qa'
-                    ? '知识库 AI 助手'
-                    : assistantFieldTarget
-                      ? `字段微调 · ${assistantFieldTarget.fieldLabel}`
-                      : t('assistantTitle')}
+                : assistantFieldTarget?.mode === 'character-chat'
+                  ? `角色试戏 · ${assistantFieldTarget.fieldLabel}`
+                  : assistantFieldTarget?.mode === 'blueprint-check'
+                    ? '蓝图 AI 检查'
+                    : assistantFieldTarget?.mode === 'knowledge-qa'
+                      ? '知识库 AI 助手'
+                      : assistantFieldTarget
+                        ? `字段微调 · ${assistantFieldTarget.fieldLabel}`
+                        : t('assistantTitle')}
             </div>
             <div className="assistant-subtitle">
               {isRunMonitorMode
                 ? '独立任务监视 · 不污染主 AI 助手'
-                : assistantFieldTarget
-                  ? '独立上下文 · 不污染主 AI 助手'
-                  : activeBook
-                    ? `《${activeBook.title}》· 第 ${activeChapterNumber} 章`
-                    : '可创建作品与构思顾问'}
+                : assistantFieldTarget?.mode === 'character-chat'
+                  ? `严守第 ${assistantFieldTarget.focusChapterNumber ?? activeChapterNumber} 章视角边界 · 不修改角色正史`
+                  : assistantFieldTarget
+                    ? '独立上下文 · 不污染主 AI 助手'
+                    : activeBook
+                      ? `《${activeBook.title}》· 第 ${activeChapterNumber} 章`
+                      : '可创建作品与构思顾问'}
             </div>
           </div>
         </div>
@@ -883,7 +1341,11 @@ export function AssistantSidebar() {
         {messages.length === 0 ? (
           <div className="assistant-empty">
             <div className="assistant-empty-lead">
-              {assistantFieldTarget?.mode === 'blueprint-check' ? (
+              {assistantFieldTarget?.mode === 'character-chat' ? (
+                <>
+                  你正在以作者身份与 <strong>{assistantFieldTarget.fieldLabel}</strong> 试戏对谈。角色只知晓第 {assistantFieldTarget.focusChapterNumber ?? activeChapterNumber} 章及之前的经历与被授权的秘密，<strong>绝不剧透后续，也不会修改角色档案</strong>；满意的语感可一键沉淀为长期写作叮嘱。
+                </>
+              ) : assistantFieldTarget?.mode === 'blueprint-check' ? (
                 <>
                   本对话为<strong>章节蓝图检查</strong>专属独立上下文，自动绑定全书设定、故事秘密知情边界与所有章节蓝图，<strong>不会污染主 AI 助手</strong>；审查后可直接追问并让 AI 自动补全或改写蓝图（支持一键撤销）。
                 </>
@@ -921,12 +1383,29 @@ export function AssistantSidebar() {
               key={msg.id}
               msg={msg}
               threadKey={threadKey}
+              books={books}
+              activeBookId={activeBookId}
               isPureFieldMode={assistantFieldTarget?.mode === 'field'}
+              isCharacterChatMode={assistantFieldTarget?.mode === 'character-chat'}
+              isStreamingGlobal={isStreaming}
               copiedId={copiedId}
               fieldApplyLabel={assistantFieldTarget?.onApply ? assistantFieldTarget.fieldLabel : undefined}
               onApplyField={assistantFieldTarget?.onApply ? handleApplyField : undefined}
+              onSaveCharacterDirective={
+                assistantFieldTarget?.mode === 'character-chat' && activeBook
+                  ? (replyText) => {
+                      const snippet = replyText.replace(/\s+/g, ' ').trim().slice(0, 72);
+                      if (!snippet) return;
+                      addSteeringDirective(
+                        activeBook.id,
+                        `【${assistantFieldTarget.fieldLabel} 语感参考】保持类似口吻与立场：「${snippet}${replyText.trim().length > 72 ? '…' : ''}」`,
+                      );
+                    }
+                  : undefined
+              }
               onApplyCandidate={applyFieldCandidate}
               onUndoCandidate={undoFieldCandidate}
+              onSubmitChoice={handleChoiceSubmit}
               onCopy={handleCopy}
               onStop={stopAssistantStream}
               onExecuteActions={executeAssistantMessageActions}
@@ -939,22 +1418,117 @@ export function AssistantSidebar() {
       </div>
 
       <div className="assistant-composer">
+        {!isFieldMode && activeBook && (
+          <div className="assistant-context-bar">
+            <div className="assistant-context-pins-row">
+              <button
+                type="button"
+                className={`assistant-at-btn ${atPickerOpen ? 'is-active' : ''}`}
+                onClick={() => {
+                  setAtPickerOpen((v) => !v);
+                  setAtQuery('');
+                }}
+                title="引用章节、角色、伏笔或知识库资料到本轮上下文（输入 @ 也可触发）"
+              >
+                <AtSign size={11} />
+                <span>引用</span>
+              </button>
+              {assistantContextPins.map((pin) => (
+                <span key={pin.id} className="assistant-pin-pill">
+                  <span>@{pin.label}</span>
+                  <button
+                    type="button"
+                    className="assistant-pin-remove"
+                    aria-label={`移除引用 ${pin.label}`}
+                    onClick={() => removeAssistantContextPin(pin.id)}
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div
+              className={`assistant-budget-pill is-${contextBudget.level}`}
+              title={`本轮估算上下文约 ${contextBudget.estimatedTokens.toLocaleString()} tokens / 模型窗口 ${contextBudget.modelWindow.toLocaleString()} tokens（${contextBudget.ratioPct}%）`}
+            >
+              <span>
+                ~{(contextBudget.estimatedTokens / 1000).toFixed(1)}k /{' '}
+                {Math.round(contextBudget.modelWindow / 1000)}k
+              </span>
+              <span className="assistant-budget-track">
+                <span
+                  className="assistant-budget-fill"
+                  style={{ width: `${Math.max(4, contextBudget.ratioPct)}%` }}
+                />
+              </span>
+            </div>
+          </div>
+        )}
+
+        {atPickerOpen && !isFieldMode && activeBook && (
+          <div className="assistant-at-popover" role="listbox" aria-label="引用全书上下文">
+            <div className="assistant-at-head">
+              <span>@ 引用全书上下文（自动排除拆书参考与未来定稿）</span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-icon btn-sm"
+                style={{ width: 20, height: 20 }}
+                onClick={() => setAtPickerOpen(false)}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            <div className="assistant-at-list">
+              {mentionCandidates.length > 0 ? (
+                mentionCandidates.map((item) => (
+                  <button
+                    key={`${item.kind}-${item.refId}`}
+                    type="button"
+                    className="assistant-at-item"
+                    onClick={() => handlePickMention(item)}
+                  >
+                    <span className="row" style={{ gap: 6, minWidth: 0 }}>
+                      {item.kind === 'chapter' && <FileText size={12} />}
+                      {item.kind === 'character' && <Users size={12} />}
+                      {item.kind === 'thread' && <GitBranch size={12} />}
+                      {item.kind === 'knowledge' && <BookMarked size={12} />}
+                      <span className="assistant-at-label">{item.label}</span>
+                    </span>
+                    <span className="assistant-at-sub">{item.sub}</span>
+                  </button>
+                ))
+              ) : (
+                <div className="assistant-at-empty">暂无可引用的匹配条目</div>
+              )}
+            </div>
+          </div>
+        )}
+
         <textarea
           ref={inputRef}
           className="assistant-input"
           rows={3}
           placeholder={
-            assistantFieldTarget?.mode === 'field'
-              ? `输入对「${assistantFieldTarget.fieldLabel}」的要求（如：写 2 版备选、更简短、直接用方案一）…`
+            assistantFieldTarget?.mode === 'character-chat'
+              ? `直接向 ${assistantFieldTarget.fieldLabel} 提问，或给一个临时场景试探 ta 的反应…`
+              : assistantFieldTarget?.mode === 'field'
+                ? `输入对「${assistantFieldTarget.fieldLabel}」的要求（如：写 2 版备选、更简短、直接用方案一）…`
               : assistantFieldTarget?.mode === 'blueprint-check'
                 ? '继续追问蓝图问题，或让 AI 补全并写入指定章节蓝图…'
                 : assistantFieldTarget?.mode === 'knowledge-qa'
                   ? '提问知识库设定、核查冲突，或让 AI 整理新资料写入知识库…'
-                  : t('assistantPlaceholder')
+                  : activeBook
+                    ? '输入问题或创作想法（输入 @ 可精准引用章节/角色/资料，Enter 发送）…'
+                    : t('assistantPlaceholder')
           }
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => handleInputChange(e.target.value)}
           onKeyDown={(e) => {
+            if (e.key === 'Escape' && atPickerOpen) {
+              e.preventDefault();
+              setAtPickerOpen(false);
+              return;
+            }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               handleSend();

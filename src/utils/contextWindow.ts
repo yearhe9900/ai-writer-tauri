@@ -9,12 +9,12 @@ export type ContextWindowSourceLabel =
   | 'default';
 
 export const CONTEXT_WINDOW_SOURCE_TEXT: Record<ContextWindowSourceLabel, string> = {
-  manual: '你填的',
-  learned: '报错自学习',
-  measured: '本机实测',
-  provider: '来自服务商',
-  builtin: '内置资料',
-  default: '默认值',
+  manual: '自定义',
+  learned: '自动校准',
+  measured: '实测',
+  provider: '服务商',
+  builtin: '预设',
+  default: '默认',
 };
 
 export interface ResolveContextWindowInput {
@@ -101,8 +101,29 @@ export function extractContextWindowFromError(detail: string): number | null {
   return null;
 }
 
+export function formatTokenCountShort(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1_000_000) {
+    const roundedM = Math.round(tokens / 1_000_000);
+    if (Math.abs(tokens - roundedM * 1_000_000) <= 50_000) {
+      return `${roundedM}M`;
+    }
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (tokens >= 1000) {
+    if (tokens % 1024 === 0) return `${tokens / 1024}K`;
+    if (tokens % 1000 === 0) return `${tokens / 1000}K`;
+    return `${Math.round(tokens / 1000)}K`;
+  }
+  return String(Math.round(tokens));
+}
+
 export function formatContextWindowBadge(model: ModelConfig): string {
+  return `上下文 ${formatTokenCountShort(model.contextWindow)}`;
+}
+
+export function formatContextWindowTooltip(model: ModelConfig): string {
   const src = (model.contextWindowSource as ContextWindowSourceLabel) || 'default';
-  const label = CONTEXT_WINDOW_SOURCE_TEXT[src] ?? '默认值';
-  return `窗口 ${model.contextWindow.toLocaleString()} · ${label}`;
+  const label = CONTEXT_WINDOW_SOURCE_TEXT[src] ?? '默认';
+  return `上下文上限 ${model.contextWindow.toLocaleString()} tokens（${label}）`;
 }

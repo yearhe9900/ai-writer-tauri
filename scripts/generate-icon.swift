@@ -93,48 +93,41 @@ ctx.setLineWidth(5)
 ctx.addPath(innerPath)
 ctx.strokePath()
 
-// Subtle ink pool crescent at the top of the inner frame
-let poolRect = CGRect(x: size * 0.28, y: size * 0.72, width: size * 0.44, height: 86)
-let poolPath = CGPath(roundedRect: poolRect, cornerWidth: 43, cornerHeight: 43, transform: nil)
-ctx.setFillColor(CGColor(red: 0.05, green: 0.10, blue: 0.14, alpha: 0.42))
-ctx.addPath(poolPath)
-ctx.fillPath()
-ctx.setStrokeColor(CGColor(red: 0.95, green: 0.92, blue: 0.84, alpha: 0.14))
-ctx.setLineWidth(2.5)
-ctx.addPath(poolPath)
-ctx.strokePath()
-
-// Draw centered Songti calligraphy character "砚" in warm parchment cream
+// Draw optically centered Songti calligraphy character "砚" in warm parchment cream
 let nsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
 NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = nsContext
 
-let font = NSFont(name: "Songti SC Bold", size: 420)
-    ?? NSFont(name: "STSongti-SC-Bold", size: 420)
-    ?? NSFont(name: "STSong", size: 420)
-    ?? NSFont.systemFont(ofSize: 400, weight: .semibold)
+let font = NSFont(name: "Songti SC Bold", size: 460)
+    ?? NSFont(name: "STSongti-SC-Bold", size: 460)
+    ?? NSFont(name: "STSong", size: 460)
+    ?? NSFont.systemFont(ofSize: 440, weight: .semibold)
 
 let textColor = NSColor(calibratedRed: 0.97, green: 0.94, blue: 0.88, alpha: 1.0)
-let shadow = NSShadow()
-shadow.shadowOffset = NSSize(width: 0, height: -8)
-shadow.shadowBlurRadius = 18
-shadow.shadowColor = NSColor(calibratedRed: 0.04, green: 0.08, blue: 0.12, alpha: 0.45)
-
 let attrs: [NSAttributedString.Key: Any] = [
     .font: font,
     .foregroundColor: textColor,
-    .shadow: shadow,
 ]
 let charStr = NSAttributedString(string: "砚", attributes: attrs)
-let textSize = charStr.size()
-let drawPoint = NSPoint(
-    x: (size - textSize.width) / 2.0 - 10,
-    y: (size - textSize.height) / 2.0 - 52
+let ctLine = CTLineCreateWithAttributedString(charStr)
+ctx.saveGState()
+ctx.textMatrix = .identity
+ctx.textPosition = .zero
+let glyphBounds = CTLineGetImageBounds(ctLine, ctx)
+// Optically center the actual inked glyph bounding box inside iconRect
+let drawX = iconRect.midX - (glyphBounds.origin.x + glyphBounds.width / 2.0)
+let drawY = iconRect.midY - (glyphBounds.origin.y + glyphBounds.height / 2.0) + 6
+ctx.setShadow(
+    offset: CGSize(width: 0, height: -8),
+    blur: 18,
+    color: CGColor(red: 0.04, green: 0.08, blue: 0.12, alpha: 0.45)
 )
-charStr.draw(at: drawPoint)
+ctx.textPosition = CGPoint(x: drawX, y: drawY)
+CTLineDraw(ctLine, ctx)
+ctx.restoreGState()
 
 // Small traditional cinnabar vermilion seal square in bottom-right corner
-let sealSize: CGFloat = 86
+let sealSize: CGFloat = 88
 let sealRect = CGRect(x: innerRect.maxX - sealSize - 38, y: innerRect.minY + 38, width: sealSize, height: sealSize)
 let sealPath = NSBezierPath(roundedRect: sealRect, xRadius: 18, yRadius: 18)
 NSColor(calibratedRed: 0.75, green: 0.28, blue: 0.22, alpha: 0.95).setFill()
@@ -148,11 +141,17 @@ let sealAttrs: [NSAttributedString.Key: Any] = [
     .foregroundColor: NSColor(calibratedRed: 0.98, green: 0.95, blue: 0.90, alpha: 1.0),
 ]
 let sealChar = NSAttributedString(string: "墨", attributes: sealAttrs)
-let sealTextSize = sealChar.size()
-sealChar.draw(at: NSPoint(
-    x: sealRect.midX - sealTextSize.width / 2.0,
-    y: sealRect.midY - sealTextSize.height / 2.0 - 3
-))
+let sealLine = CTLineCreateWithAttributedString(sealChar)
+ctx.saveGState()
+ctx.textMatrix = .identity
+ctx.textPosition = .zero
+let sealBounds = CTLineGetImageBounds(sealLine, ctx)
+ctx.textPosition = CGPoint(
+    x: sealRect.midX - (sealBounds.origin.x + sealBounds.width / 2.0),
+    y: sealRect.midY - (sealBounds.origin.y + sealBounds.height / 2.0)
+)
+CTLineDraw(sealLine, ctx)
+ctx.restoreGState()
 
 NSGraphicsContext.restoreGraphicsState()
 ctx.restoreGState()

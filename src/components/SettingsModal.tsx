@@ -36,7 +36,10 @@ import {
 import { mockFetchModelList, mockTestModelConnection } from '../services/mockApi';
 import { backendClient, extractBackendError, isTauriRuntime } from '../services/client';
 import { scanSkillSafety } from '../utils/styleSample';
-import { formatContextWindowBadge } from '../utils/contextWindow';
+import {
+  formatContextWindowBadge,
+  formatContextWindowTooltip,
+} from '../utils/contextWindow';
 import { formatShortDate, uid } from '../utils/format';
 import { CustomSelect } from './CustomSelect';
 import { PromptTemplatesPanel } from './PromptTemplatesPanel';
@@ -47,6 +50,14 @@ const STAGE_LABELS: Record<SkillStage, string> = {
   drafting: '正文起草',
   review: 'AI 审稿',
   revision: '修稿润色',
+};
+
+const PROTOCOL_LABELS: Record<LlmProtocol, string> = {
+  'openai-compatible': 'OpenAI 兼容',
+  'openai-responses': 'OpenAI Responses',
+  anthropic: 'Anthropic',
+  gemini: 'Gemini',
+  ollama: 'Ollama',
 };
 
 const PRESET_MAP: Record<
@@ -200,35 +211,35 @@ export function SettingsModal() {
   > = {
     models: {
       title: t('tabModels'),
-      desc: '配置本地或云端大模型端点、API 密钥与上下文窗口上限，密钥仅加密保存在本机应用数据目录。',
+      desc: '管理云端与本地 AI 模型连接，API 密钥仅加密保存在本机。',
     },
     routing: {
       title: t('tabRouting'),
-      desc: '按写作阶段独立指派模型，兼顾长文起草文笔、审稿推理精度与后台派生速度。',
+      desc: '为构思、起草、审稿与润色分别指派最合适的模型。',
     },
     prompts: {
       title: t('tabPrompts'),
-      desc: '管理各 AI 功能模块的全局与当前作品级提示词，自定义文风与指令的同时守住防剧透与补丁铁律。',
+      desc: '按需定制各环节提示词，让 AI 更贴合你的文风与叙事节奏。',
     },
     skills: {
       title: t('tabSkills'),
-      desc: '启用纯文本创作规范 Skill，按写作阶段自动注入；安全扫描默认拦截脚本与危险声明。',
+      desc: '启用纯文本写作规范与风格手册，在指定阶段自动生效。',
     },
     proxy: {
       title: t('tabProxy'),
-      desc: '配置出站 HTTP/SOCKS5 代理；局域网与本机模型（Ollama / LM Studio）自动直连不绕代理。',
+      desc: '按需配置网络代理；本机与局域网模型会自动直连。',
     },
     backup: {
       title: t('tabBackup'),
-      desc: '管理本地应用锁、WebDAV 文件级加密云备份与便携归档（.ainovel / JSON）的导入导出。',
+      desc: '管理本地应用锁、WebDAV 云备份以及作品归档的导入导出。',
     },
     appearance: {
       title: t('tabAppearance'),
-      desc: '调整界面语言、宣纸浅色 / 松墨深色主题、正文字号、创作策略与后台任务通知偏好。',
+      desc: '自定义界面语言、宣纸 / 松墨主题、正文字号与创作偏好。',
     },
     about: {
       title: t('tabAbout'),
-      desc: '项目定位、开源仓库地址、GNU GPL-3.0 开源协议与核心技术栈说明。',
+      desc: '了解砚台的设计理念、版本信息与开源社区。',
     },
   };
 
@@ -448,7 +459,7 @@ export function SettingsModal() {
                             updateAppLock({ enabled: status.enabled, hint: status.hint, passcode: '' });
                           }
                           setNewPasscode('');
-                          pushToast('已保存锁定密码（Rust Argon2id 哈希已落盘）', 'success');
+                          pushToast('锁定密码已加密保存', 'success');
                         } catch (err) {
                           const { code } = extractBackendError(err);
                           pushToast(tErr(code), 'warn');
@@ -675,11 +686,11 @@ export function SettingsModal() {
 
           {tab === 'models' && (
             <>
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                {isDesktop
-                  ? '桌面模式已接入 Rust 真实多协议请求：API Key 仅保存在本机应用数据目录的 0600 加密保险箱中，不写入 localStorage。'
-                  : '前端预览仅保存模拟配置（不发真实网络请求）；桌面端密钥本地加密保存。'}
-              </div>
+              {!isDesktop && (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  当前为浏览器预览模式，配置仅作演示；桌面端将自动启用本地加密存储与真实请求。
+                </div>
+              )}
 
               {settings.models.length === 0 && (
                 <div className="empty-state card" style={{ padding: 14, fontSize: 12 }}>
@@ -692,8 +703,13 @@ export function SettingsModal() {
                   <div className="row-between" style={{ flexWrap: 'wrap' }}>
                     <div className="row" style={{ flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 13 }}>{m.name}</strong>
-                      <span className="badge badge-neutral">{m.protocol}</span>
                       <span className="badge badge-neutral">
+                        {PROTOCOL_LABELS[m.protocol] ?? m.protocol}
+                      </span>
+                      <span
+                        className="badge badge-neutral"
+                        title={formatContextWindowTooltip(m)}
+                      >
                         {formatContextWindowBadge(m)}
                       </span>
                       {m.isLocal ? (
@@ -757,7 +773,9 @@ export function SettingsModal() {
                                       .catch(() => null)
                                   : null;
                               const message = res
-                                ? `${res.message}（${res.latencyMs} ms）`
+                                ? /\bms\b/i.test(res.message)
+                                  ? res.message
+                                  : `${res.message} · ${res.latencyMs}ms`
                                 : '测速无响应';
                               upsertModel({
                                 ...m,
@@ -1119,7 +1137,7 @@ export function SettingsModal() {
                         try {
                           await backendClient.scanSkillMarkdown(newSkillContent);
                           setSkillPreviewBlocked([]);
-                          pushToast('Rust 安全审查通过：纯提示词内容', 'success');
+                          pushToast('安全审查通过：纯提示词内容', 'success');
                         } catch (err) {
                           const { code, detail } = extractBackendError(err);
                           const reasons = detail ? detail.split(',').map((s) => s.trim()).filter(Boolean) : [tErr(code)];
@@ -1163,7 +1181,7 @@ export function SettingsModal() {
                         content: newSkillContent.trim(),
                         stages: ['drafting'],
                         enabled: true,
-                        source: isDesktop ? 'Rust 安全审查安装' : '本地审查安装',
+                        source: '安全审查通过',
                       });
                       setNewSkillName('');
                       setNewSkillDesc('');
@@ -1361,16 +1379,22 @@ export function SettingsModal() {
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <strong className="about-brand-name">砚台 · Inkwell Studio</strong>
                       <span className="badge badge-accent">
-                        v{nativeAppInfo?.version ?? '0.2.1'}
+                        v{nativeAppInfo?.version ?? '0.4.0'}
                       </span>
                       <span className="badge badge-sage">GPL-3.0</span>
                     </div>
                     <p className="about-tagline">
-                      长篇有章法，落笔归作者。本地优先的开源 AI 长篇小说写作桌面工作台。
+                      长篇有章法，落笔归作者。献给长篇创作者的本地优先桌面写作室。
                     </p>
                     {isDesktop && nativeAppInfo && (
                       <div className="about-env-meta">
-                        运行环境：{nativeAppInfo.platform} / {nativeAppInfo.arch} · 数据目录：app.inkwell.studio
+                        {nativeAppInfo.platform === 'macos'
+                          ? 'macOS'
+                          : nativeAppInfo.platform === 'windows'
+                            ? 'Windows'
+                            : nativeAppInfo.platform}
+                        {' · '}
+                        {nativeAppInfo.arch === 'aarch64' ? 'Apple Silicon' : nativeAppInfo.arch}
                       </div>
                     )}
                   </div>
@@ -1380,36 +1404,34 @@ export function SettingsModal() {
               <div className="card stack" style={{ padding: 18, gap: 12 }}>
                 <div className="row" style={{ gap: 8 }}>
                   <BookOpen size={15} style={{ color: 'var(--accent)' }} />
-                  <strong style={{ fontSize: 14 }}>项目简介</strong>
+                  <strong style={{ fontSize: 14 }}>关于砚台</strong>
                 </div>
                 <p className="about-prose">
-                  <strong>砚台（Inkwell Studio）</strong>是一款基于{' '}
-                  <code>Tauri 2 + Rust + React 19 + TypeScript</code>{' '}
-                  独立构建的本地优先 AI 长篇创作桌面软件。它专为十万字至百万字级长篇故事的持续创作与修订而设计，拒绝账号绑定与黑盒代写，将全部设定事实、角色时间线、视角秘密与修订决定权完整交还给作者本人。
+                  <strong>砚台（Inkwell Studio）</strong>是一款专为长篇小说持续创作与精修打造的本地桌面写作软件。无需注册账号，也不替你黑盒代写——从世界观、人物弧光、伏笔脉络到逐段修稿，所有创作决定权始终握在作者手中。
                 </p>
                 <div className="about-pillars">
                   <div className="about-pillar-item">
-                    <strong>本地优先与零账号隐私</strong>
+                    <strong>本机存储，私密安心</strong>
                     <span>
-                      作品库落地本机 SQLite（WAL + FTS5），API 密钥以 ChaCha20-Poly1305 加密保存，支持 Argon2id 应用锁与 WebDAV 自主云备份。
+                      作品、设定与密钥全部加密保存在你的电脑本地，无需登录账号，支持应用锁与 WebDAV 自主备份。
                     </span>
                   </div>
                   <div className="about-pillar-item">
-                    <strong>视角信息差与防剧透守卫</strong>
+                    <strong>严守视角，拒绝剧透</strong>
                     <span>
-                      严格区分计划揭晓章、读者已知与角色知情权，分道知识库检索硬排除未来章节与参考书专名，防止 AI 提前剧透或设定串味。
+                      清晰区分角色与读者各自的已知边界，写稿与资料检索自动避开未到章节与参考书内容，避免提前剧透或设定串味。
                     </span>
                   </div>
                   <div className="about-pillar-item">
-                    <strong>段落级补丁与作者主导</strong>
+                    <strong>逐段精修，作者拍板</strong>
                     <span>
-                      AI 审稿、修稿与批注均生成 P1..Pn 局部差异补丁，未命中段落字节级保留全角缩进，每一处改动由作者逐段拍板。
+                      AI 审稿、批注与修稿均以清晰的段落对比呈现，完整保留原稿排版与缩进，每一处改动由你亲手确认。
                     </span>
                   </div>
                   <div className="about-pillar-item">
-                    <strong>多模型路由与便携归档</strong>
+                    <strong>自由择模，出版导出</strong>
                     <span>
-                      支持云端主流模型及 Ollama / LM Studio 本地模型按阶段分工路由，支持 Markdown / TXT 成稿导出与 .ainovel 便携归档迁移。
+                      支持云端主流模型及 Ollama / LM Studio 本地模型按阶段分工，支持 EPUB 电子书、Markdown、TXT、设定圣经与便携归档导出。
                     </span>
                   </div>
                 </div>

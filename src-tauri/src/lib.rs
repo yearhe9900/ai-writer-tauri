@@ -10,6 +10,7 @@ mod storage;
 mod workflow;
 mod workspace;
 
+use llm::usage::UsageStore;
 use security::app_lock::AppLockStore;
 use std::sync::Mutex;
 use storage::lease::SessionLeaseRegistry;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub library: LibraryStore,
     pub leases: SessionLeaseRegistry,
     pub runs: RunManager,
+    pub usage_store: UsageStore,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -41,12 +43,14 @@ pub fn run() {
             let library = LibraryStore::new(paths.books_dir())?;
             let leases = SessionLeaseRegistry::default();
             let runs = RunManager::default();
+            let usage_store = UsageStore::new(paths.usage_db_path())?;
             app.manage(AppState {
                 paths,
                 lock_store: Mutex::new(lock_store),
                 library,
                 leases,
                 runs,
+                usage_store,
             });
             Ok(())
         })
@@ -73,10 +77,12 @@ pub fn run() {
             commands::llm::llm_fetch_models,
             commands::llm::llm_probe_context_window,
             commands::llm::llm_stream_run,
+            commands::llm::llm_list_usage,
             commands::llm::workflow_cancel_run,
             commands::llm::workflow_list_runs,
             commands::llm::workflow_discard_recovery,
             commands::retrieval::kb_search_lanes,
+            commands::retrieval::kb_search_hybrid,
             commands::retrieval::kb_check_conflict,
             commands::retrieval::kb_chunk_preview,
             commands::retrieval::context_assemble_chapter,
@@ -87,6 +93,8 @@ pub fn run() {
             commands::writing::character_check_death_state,
             commands::writing::prompt_build_workflow,
             commands::backup::export_book_formatted,
+            commands::backup::export_book_epub_bytes,
+            commands::backup::export_book_split_zip_bytes,
             commands::backup::backup_export_archive,
             commands::backup::backup_restore_archive,
             commands::backup::backup_export_archive_bytes,

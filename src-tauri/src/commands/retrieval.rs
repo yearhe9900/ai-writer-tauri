@@ -2,11 +2,13 @@ use crate::domain::context::{
     assemble_chapter_context_with_overrides, AssembledContext, ChapterPromptOverrides,
 };
 use crate::error::AppResult;
+use crate::llm::types::{ModelConfig, ProxyConfig};
 use crate::retrieval::chunker::chunk_text;
 use crate::retrieval::search::{
     check_knowledge_conflict, search_knowledge_lanes, ConflictCheckResult, KnowledgeDocInput,
     LaneSearchResult,
 };
+use crate::retrieval::semantic::hybrid_search_knowledge_lanes;
 use crate::AppState;
 use tauri::State;
 
@@ -34,6 +36,30 @@ pub fn kb_search_lanes(
         current_chapter,
         include_finalized_lane,
     ))
+}
+
+#[tauri::command]
+pub async fn kb_search_hybrid(
+    state: State<'_, AppState>,
+    book_id: String,
+    query: String,
+    current_chapter: i64,
+    include_finalized_lane: bool,
+    embedding_model: Option<ModelConfig>,
+    rerank_model: Option<ModelConfig>,
+    proxy: ProxyConfig,
+) -> AppResult<LaneSearchResult> {
+    let docs = read_docs(&state, &book_id)?;
+    Ok(hybrid_search_knowledge_lanes(
+        &docs,
+        &query,
+        current_chapter,
+        include_finalized_lane,
+        embedding_model.as_ref(),
+        rerank_model.as_ref(),
+        &proxy,
+    )
+    .await)
 }
 
 #[tauri::command]

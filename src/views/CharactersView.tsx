@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Clock, Link2, Lock, Plus, Sparkles, UserPlus } from 'lucide-react';
+import { Clock, Link2, Lock, MessageSquare, Plus, Sparkles, UserPlus } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { BookProject, CharacterProfile } from '../types/novel';
 import { SingleFieldPatchPopover } from '../components/SingleFieldPatchPopover';
@@ -17,6 +17,7 @@ export function CharactersView({ book }: Props) {
     addTimelineEntry,
     addRelation,
     resolveCharacterProposal,
+    openAssistantForCharacterChat,
   } = useAppStore();
   const [selectedId, setSelectedId] = useState<string>(book.characters[0]?.id ?? '');
   const [asOfChapter, setAsOfChapter] = useState<number>(3);
@@ -41,22 +42,29 @@ export function CharactersView({ book }: Props) {
 
   const maxChapter = Math.max(
     6,
-    book.setup.targetChapters > 0 ? Math.min(book.setup.targetChapters, 18) : 6,
+    book.setup.targetChapters > 0 ? book.setup.targetChapters : 6,
     ...book.chapters.map((c) => c.chapterNumber),
+    ...book.blueprints.map((b) => b.chapterNumber),
+    ...book.characters.flatMap((c) => [
+      ...c.timeline.map((t) => t.effectiveChapter),
+      ...c.relations.map((r) => r.effectiveChapter),
+    ]),
   );
+
+  const clampedAsOfChapter = Math.min(Math.max(1, asOfChapter), maxChapter);
 
   const stateAsOf = useMemo(() => {
     if (!selected) return null;
     const eligible = selected.timeline
-      .filter((t) => t.effectiveChapter <= asOfChapter)
+      .filter((t) => t.effectiveChapter <= clampedAsOfChapter)
       .sort((a, b) => a.effectiveChapter - b.effectiveChapter);
     return eligible[eligible.length - 1] ?? null;
-  }, [selected, asOfChapter]);
+  }, [selected, clampedAsOfChapter]);
 
   const relationsAsOf = useMemo(() => {
     if (!selected) return [];
-    return selected.relations.filter((r) => r.effectiveChapter <= asOfChapter);
-  }, [selected, asOfChapter]);
+    return selected.relations.filter((r) => r.effectiveChapter <= clampedAsOfChapter);
+  }, [selected, clampedAsOfChapter]);
 
   const pendingProposals = book.characterProposals.filter((p) => p.status === 'pending');
 
@@ -65,12 +73,13 @@ export function CharactersView({ book }: Props) {
     const knows = book.storySecrets.filter(
       (s) =>
         s.visibility === 'public' ||
-        (s.publiclyKnownFromChapter !== undefined && s.publiclyKnownFromChapter <= asOfChapter) ||
-        (s.knownBy[selected.id] !== undefined && s.knownBy[selected.id] <= asOfChapter),
+        (s.publiclyKnownFromChapter !== undefined &&
+          s.publiclyKnownFromChapter <= clampedAsOfChapter) ||
+        (s.knownBy[selected.id] !== undefined && s.knownBy[selected.id] <= clampedAsOfChapter),
     );
     const blind = book.storySecrets.filter((s) => !knows.some((k) => k.id === s.id));
     return { knows, blind };
-  }, [selected, book.storySecrets, asOfChapter]);
+  }, [selected, book.storySecrets, clampedAsOfChapter]);
 
   return (
     <div className="split-list-detail">
@@ -237,23 +246,58 @@ export function CharactersView({ book }: Props) {
                   )}
                 </div>
                 <p className="page-desc">
-                  结构化档案为作者事实源；写第 N 章时自动按生效章回溯人物状态与知情边界。
+                  记录人物档案、关系演变与各章状态，AI 写稿时将严格遵守角色当下的已知边界。
                 </p>
               </div>
-              <div className="row card" style={{ padding: '6px 12px', background: 'var(--bg-elevated)' }}>
-                <Clock size={14} style={{ color: 'var(--accent)' }} />
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>查看截至第</span>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    openAssistantForCharacterChat(book.id, selected.id, clampedAsOfChapter)
+                  }
+                  title={`以「${selected.name}」第 ${clampedAsOfChapter} 章的口吻与知情边界对话`}
+                >
+                  <MessageSquare size={13} />
+                  和 {selected.name} 聊聊
+                </button>
+                <div className="row card" style={{ padding: '6px 12px', background: 'var(--bg-elevated)', gap: 8 }}>
+                  <Clock size={14} style={{ color: 'var(--accent)' }} />
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>查看截至第</span>
                 <input
                   type="range"
                   min={1}
                   max={maxChapter}
-                  value={asOfChapter}
+                  value={clampedAsOfChapter}
                   onChange={(e) => setAsOfChapter(Number(e.target.value))}
-                  style={{ width: 92 }}
+                  style={{ width: 96 }}
                 />
-                <strong style={{ fontSize: 13, minWidth: 34, fontVariantNumeric: 'tabular-nums' }}>
-                  {asOfChapter} 章
-                </strong>
+                <input
+                  type="number"
+                  className="input"
+                  min={1}
+                  max={maxChapter}
+                  value={clampedAsOfChapter}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (Number.isFinite(n)) {
+                      setAsOfChapter(Math.min(maxChapter, Math.max(1, Math.floor(n))));
+                    }
+                  }}
+                  aria-label="截至章号"
+                  style={{
+                    width: 58,
+                    padding: '3px 6px',
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    textAlign: 'center',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                />
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                  / {maxChapter} 章
+                </span>
+              </div>
               </div>
             </div>
 
@@ -262,7 +306,7 @@ export function CharactersView({ book }: Props) {
                 <div className="row">
                   <Lock size={14} style={{ color: 'var(--accent)' }} />
                   <strong style={{ fontSize: 13 }}>
-                    第 {asOfChapter} 章知情边界（只读视图）
+                    第 {clampedAsOfChapter} 章知情边界（只读视图）
                   </strong>
                 </div>
                 <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
@@ -283,7 +327,7 @@ export function CharactersView({ book }: Props) {
             <div className="card stack" style={{ padding: 18, background: 'var(--bg-elevated)' }}>
               <div className="row-between">
                 <strong style={{ fontSize: 13 }}>
-                  第 {asOfChapter} 章视角下的当前状态（防剧透快照）
+                  第 {clampedAsOfChapter} 章视角下的当前状态（防剧透快照）
                 </strong>
                 <button className="btn btn-sm" onClick={() => setTlOpen((v) => !v)}>
                   <Plus size={13} />

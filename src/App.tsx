@@ -60,12 +60,14 @@ export default function App() {
     books,
     activeBookId,
     activeStage,
+    focusMode,
     setStage,
     settings,
     settingsOpen,
     setSettingsOpen,
     setCommandOpen,
     toggleAssistant,
+    toggleFocusMode,
     bootstrapDesktop,
   } = useAppStore();
   const { t } = useT();
@@ -100,11 +102,16 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
         toggleAssistant();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        if (useAppStore.getState().activeBookId && !useAppStore.getState().settingsOpen) {
+          e.preventDefault();
+          toggleFocusMode();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setCommandOpen, setSettingsOpen, toggleAssistant]);
+  }, [setCommandOpen, setSettingsOpen, toggleAssistant, toggleFocusMode]);
 
   const activeBook = books.find((b) => b.id === activeBookId) ?? null;
 
@@ -152,46 +159,48 @@ export default function App() {
             }}
           >
             {activeBook ? (
-              <div className="workspace-layout">
-                <nav className="stage-rail" aria-label="创作流程">
-                  <div className="rail-section-label">{t('groupPlan')}</div>
-                  {NAV_ITEMS.filter((i) => i.group === 'plan').map((item) => {
-                    const count = getCount(item.key);
-                    return (
-                      <button
-                        key={item.key}
-                        className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
-                        onClick={() => setStage(item.key)}
-                      >
-                        <span className="rail-item-left">
-                          {item.icon}
-                          <span>{t(item.labelKey)}</span>
-                        </span>
-                        {count && <span className="rail-count">{count}</span>}
-                      </button>
-                    );
-                  })}
+              <div className={`workspace-layout ${focusMode ? 'is-focus-mode' : ''}`}>
+                {!focusMode && (
+                  <nav className="stage-rail" aria-label="创作流程">
+                    <div className="rail-section-label">{t('groupPlan')}</div>
+                    {NAV_ITEMS.filter((i) => i.group === 'plan').map((item) => {
+                      const count = getCount(item.key);
+                      return (
+                        <button
+                          key={item.key}
+                          className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                          onClick={() => setStage(item.key)}
+                        >
+                          <span className="rail-item-left">
+                            {item.icon}
+                            <span>{t(item.labelKey)}</span>
+                          </span>
+                          {count && <span className="rail-count">{count}</span>}
+                        </button>
+                      );
+                    })}
 
-                  <div className="rail-section-label" style={{ marginTop: 10 }}>
-                    {t('groupWrite')}
-                  </div>
-                  {NAV_ITEMS.filter((i) => i.group === 'write').map((item) => {
-                    const count = getCount(item.key);
-                    return (
-                      <button
-                        key={item.key}
-                        className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
-                        onClick={() => setStage(item.key)}
-                      >
-                        <span className="rail-item-left">
-                          {item.icon}
-                          <span>{t(item.labelKey)}</span>
-                        </span>
-                        {count && <span className="rail-count">{count}</span>}
-                      </button>
-                    );
-                  })}
-                </nav>
+                    <div className="rail-section-label" style={{ marginTop: 10 }}>
+                      {t('groupWrite')}
+                    </div>
+                    {NAV_ITEMS.filter((i) => i.group === 'write').map((item) => {
+                      const count = getCount(item.key);
+                      return (
+                        <button
+                          key={item.key}
+                          className={`rail-item ${activeStage === item.key ? 'active' : ''}`}
+                          onClick={() => setStage(item.key)}
+                        >
+                          <span className="rail-item-left">
+                            {item.icon}
+                            <span>{t(item.labelKey)}</span>
+                          </span>
+                          {count && <span className="rail-count">{count}</span>}
+                        </button>
+                      );
+                    })}
+                  </nav>
+                )}
 
                 <main className="workspace-content">
                   {activeStage === 'setup' && <SetupView book={activeBook} />}

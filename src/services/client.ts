@@ -410,6 +410,109 @@ export const backendClient = {
     return invoke<string>('export_book_formatted', { bookId, format, onlyFinalized });
   },
 
+  async exportBookEpubBytes(
+    bookId: string,
+    onlyFinalized: boolean,
+  ): Promise<{ fileName: string; bytes: number[] } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('export_book_epub_bytes', { bookId, onlyFinalized });
+  },
+
+  async exportBookSplitZipBytes(
+    bookId: string,
+    onlyFinalized: boolean,
+  ): Promise<{ fileName: string; bytes: number[] } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('export_book_split_zip_bytes', { bookId, onlyFinalized });
+  },
+
+  async listLlmUsage(
+    bookId?: string,
+    limit = 60,
+  ): Promise<{
+    totalCalls: number;
+    successCalls: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalCachedTokens: number;
+    reportedUsageCalls: number;
+    reportedCacheCalls: number;
+    avgTtftMs: number | null;
+    records: Array<{
+      id: string;
+      bookId: string;
+      chapterNumber?: number;
+      stage: string;
+      modelName: string;
+      protocol: string;
+      inputTokens?: number | null;
+      outputTokens?: number | null;
+      totalTokens?: number | null;
+      cachedInputTokens?: number | null;
+      ttftMs?: number | null;
+      durationMs: number;
+      status: string;
+      createdAt: string;
+    }>;
+  } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('llm_list_usage', { bookId: bookId ?? null, limit });
+  },
+
+  async searchKnowledgeHybrid(params: {
+    bookId: string;
+    query: string;
+    currentChapter: number;
+    includeFinalizedLane: boolean;
+    embeddingModel?: {
+      id: string;
+      name: string;
+      protocol: string;
+      baseUrl: string;
+      modelName: string;
+      contextWindow: number;
+      isLocal: boolean;
+    } | null;
+    rerankModel?: {
+      id: string;
+      name: string;
+      protocol: string;
+      baseUrl: string;
+      modelName: string;
+      contextWindow: number;
+      isLocal: boolean;
+    } | null;
+    proxy: { enabled: boolean; type: 'http' | 'socks5'; host: string; port: number };
+  }): Promise<{
+    authorMaterial: Array<{
+      docId: string;
+      docTitle: string;
+      materialRole: string;
+      sourceChapter?: number;
+      snippet: string;
+      score: number;
+    }>;
+    finalizedChapter: Array<{
+      docId: string;
+      docTitle: string;
+      materialRole: string;
+      sourceChapter?: number;
+      snippet: string;
+      score: number;
+    }>;
+  } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke('kb_search_hybrid', {
+      bookId: params.bookId,
+      query: params.query,
+      currentChapter: params.currentChapter,
+      includeFinalizedLane: params.includeFinalizedLane,
+      embeddingModel: params.embeddingModel ?? null,
+      rerankModel: params.rerankModel ?? null,
+      proxy: params.proxy,
+    });
+  },
+
   async exportPortableArchive(bookId: string, destPath: string): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return invoke<string>('backup_export_archive', { bookId, destPath });

@@ -134,7 +134,7 @@ export function BlueprintsView({ book }: Props) {
                   </button>
                 </div>
                 <p className="page-desc">
-                  支持零定稿 AI 视角检查、多章区间联动微调与写作弹层内快捷延后线索。
+                  规划每章的目标、冲突、转折与章末钩子，支持多章联动微调与视角一致性检查。
                 </p>
               </div>
               <div className="row" style={{ flexWrap: 'wrap' }}>
@@ -477,6 +477,35 @@ export function BlueprintsView({ book }: Props) {
                     maxHeight={260}
                     value={selectedBp.hook}
                     onChange={(e) => updateBlueprint(book.id, selectedBp.chapterNumber, { hook: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              <div className="grid-2">
+                <div>
+                  <label className="field-label">承接上章钩子（优先兑现旧悬念）</label>
+                  <input
+                    className="input"
+                    placeholder="例如：交代上章结尾失踪怀表的去向或给出实质线索"
+                    value={selectedBp.inheritedHook ?? ''}
+                    onChange={(e) =>
+                      updateBlueprint(book.id, selectedBp.chapterNumber, {
+                        inheritedHook: e.target.value,
+                      })
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="field-label">本章读者回报（情绪 / 信息 / 净变化）</label>
+                  <input
+                    className="input"
+                    placeholder="例如：主角识破伪造账页，与反派首次正面交锋占得先机"
+                    value={selectedBp.readerPayoff ?? ''}
+                    onChange={(e) =>
+                      updateBlueprint(book.id, selectedBp.chapterNumber, {
+                        readerPayoff: e.target.value,
+                      })
+                    }
                   />
                 </div>
               </div>

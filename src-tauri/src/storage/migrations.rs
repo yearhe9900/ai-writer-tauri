@@ -1,7 +1,7 @@
 use crate::error::AppResult;
 use rusqlite::Connection;
 
-pub const LATEST_SCHEMA_VERSION: i32 = 1;
+pub const LATEST_SCHEMA_VERSION: i32 = 3;
 
 /// 幂等 SQLite Schema 迁移器（基于 PRAGMA user_version）。
 /// 单一本地事实源，开启 WAL 与外键约束。
@@ -13,7 +13,40 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     let current: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current < 1 {
         apply_v1(conn)?;
+    }
+    if current < 2 {
+        apply_v2(conn)?;
+    }
+    if current < 3 {
+        apply_v3(conn)?;
+    }
+    if current < LATEST_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
+fn apply_v2(conn: &Connection) -> AppResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(project_meta)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "volumes_json") {
+        conn.execute("ALTER TABLE project_meta ADD COLUMN volumes_json TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn apply_v3(conn: &Connection) -> AppResult<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(project_meta)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "fact_ledger_json") {
+        conn.execute("ALTER TABLE project_meta ADD COLUMN fact_ledger_json TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "key_items_json") {
+        conn.execute("ALTER TABLE project_meta ADD COLUMN key_items_json TEXT", [])?;
     }
     Ok(())
 }

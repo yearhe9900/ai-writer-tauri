@@ -47,7 +47,7 @@ export function ArchitectureView({ book }: Props) {
           <div>
             <h1 className="page-title">故事架构</h1>
             <p className="page-desc">
-              确认后的内容作为全书事实源；派生反推结果不会直接覆盖你的设定。
+              梳理故事前提、世界观与主线大纲；确认后的内容将作为全书一致的创作依据。
             </p>
           </div>
           <div className="row">

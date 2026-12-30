@@ -26,6 +26,10 @@ impl AppDataPaths {
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
     }
+
+    pub fn usage_db_path(&self) -> PathBuf {
+        self.root.join("usage.db")
+    }
 }
 
 /// 原子写入文件：先写入同目录临时文件并 fsync，再 rename 替换，

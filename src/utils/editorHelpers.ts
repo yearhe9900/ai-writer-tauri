@@ -3,6 +3,42 @@ export interface TextMatchSpan {
   end: number;
 }
 
+export interface SearchableChapterLike {
+  chapterNumber: number;
+  title: string;
+  status: 'planned' | 'draft' | 'reopened' | 'finalized';
+  content: string;
+}
+
+export interface CrossChapterMatch {
+  chapterNumber: number;
+  chapterTitle: string;
+  chapterStatus: SearchableChapterLike['status'];
+  matchIndexInChapter: number;
+  start: number;
+  end: number;
+  previewBefore: string;
+  matchText: string;
+  previewAfter: string;
+}
+
+export interface CrossChapterSearchResult {
+  matches: CrossChapterMatch[];
+  matchedChapters: number;
+  editableMatchCount: number;
+  editableChapterCount: number;
+  finalizedMatchCount: number;
+  finalizedChapterCount: number;
+}
+
+export interface CrossChapterReplaceResult {
+  updatedChapters: Array<{ chapterNumber: number; content: string; count: number }>;
+  totalReplaced: number;
+  updatedChapterCount: number;
+  skippedFinalizedChapters: number;
+  skippedFinalizedMatches: number;
+}
+
 /**
  * 不重叠查找全部命中区间（与「全部替换」口径一致）。
  */
@@ -17,6 +53,131 @@ export function findNonOverlappingMatches(text: string, query: string): TextMatc
     cursor = idx + query.length;
   }
   return spans;
+}
+
+function buildInlineContext(
+  text: string,
+  start: number,
+  end: number,
+  radius = 22,
+): { before: string; after: string } {
+  const rawBefore = text.slice(Math.max(0, start - radius), start).replace(/\s+/g, ' ');
+  const rawAfter = text.slice(end, Math.min(text.length, end + radius)).replace(/\s+/g, ' ');
+  return {
+    before: start > radius ? `…${rawBefore}` : rawBefore,
+    after: end + radius < text.length ? `${rawAfter}…` : rawAfter,
+  };
+}
+
+/**
+ * 全书跨章查找：按章号升序返回所有不重叠命中及单行上下文预览，并统计可编辑章与已定稿章命中数。
+ */
+export function findMatchesAcrossChapters(
+  chapters: SearchableChapterLike[],
+  query: string,
+): CrossChapterSearchResult {
+  if (!query) {
+    return {
+      matches: [],
+      matchedChapters: 0,
+      editableMatchCount: 0,
+      editableChapterCount: 0,
+      finalizedMatchCount: 0,
+      finalizedChapterCount: 0,
+    };
+  }
+  const sorted = [...chapters].sort((a, b) => a.chapterNumber - b.chapterNumber);
+  const matches: CrossChapterMatch[] = [];
+  let matchedChapters = 0;
+  let editableMatchCount = 0;
+  let editableChapterCount = 0;
+  let finalizedMatchCount = 0;
+  let finalizedChapterCount = 0;
+
+  for (const ch of sorted) {
+    const spans = findNonOverlappingMatches(ch.content, query);
+    if (spans.length === 0) continue;
+    matchedChapters += 1;
+    if (ch.status === 'finalized') {
+      finalizedChapterCount += 1;
+      finalizedMatchCount += spans.length;
+    } else {
+      editableChapterCount += 1;
+      editableMatchCount += spans.length;
+    }
+    spans.forEach((span, idx) => {
+      const ctx = buildInlineContext(ch.content, span.start, span.end);
+      matches.push({
+        chapterNumber: ch.chapterNumber,
+        chapterTitle: ch.title,
+        chapterStatus: ch.status,
+        matchIndexInChapter: idx,
+        start: span.start,
+        end: span.end,
+        previewBefore: ctx.before,
+        matchText: ch.content.slice(span.start, span.end),
+        previewAfter: ctx.after,
+      });
+    });
+  }
+
+  return {
+    matches,
+    matchedChapters,
+    editableMatchCount,
+    editableChapterCount,
+    finalizedMatchCount,
+    finalizedChapterCount,
+  };
+}
+
+/**
+ * 全书跨章安全替换：仅替换未定稿章节，自动跳过已定稿不可变快照并统计跳过数量。
+ */
+export function replaceAcrossEditableChapters(
+  chapters: SearchableChapterLike[],
+  query: string,
+  replacement: string,
+): CrossChapterReplaceResult {
+  if (!query) {
+    return {
+      updatedChapters: [],
+      totalReplaced: 0,
+      updatedChapterCount: 0,
+      skippedFinalizedChapters: 0,
+      skippedFinalizedMatches: 0,
+    };
+  }
+
+  const updatedChapters: Array<{ chapterNumber: number; content: string; count: number }> = [];
+  let totalReplaced = 0;
+  let skippedFinalizedChapters = 0;
+  let skippedFinalizedMatches = 0;
+
+  for (const ch of chapters) {
+    const spans = findNonOverlappingMatches(ch.content, query);
+    if (spans.length === 0) continue;
+    if (ch.status === 'finalized') {
+      skippedFinalizedChapters += 1;
+      skippedFinalizedMatches += spans.length;
+      continue;
+    }
+    const nextContent = ch.content.split(query).join(replacement);
+    updatedChapters.push({
+      chapterNumber: ch.chapterNumber,
+      content: nextContent,
+      count: spans.length,
+    });
+    totalReplaced += spans.length;
+  }
+
+  return {
+    updatedChapters,
+    totalReplaced,
+    updatedChapterCount: updatedChapters.length,
+    skippedFinalizedChapters,
+    skippedFinalizedMatches,
+  };
 }
 
 /**

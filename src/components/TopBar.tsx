@@ -3,7 +3,9 @@ import {
   ChevronLeft,
   Download,
   Lock,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Moon,
   Search,
   Settings,
@@ -20,10 +22,12 @@ export function TopBar() {
     settings,
     runs,
     settingsOpen,
+    focusMode,
     assistantOpen,
     assistantStreamingThreadKey,
     closeBook,
     toggleTheme,
+    toggleFocusMode,
     toggleAssistant,
     setSettingsOpen,
     setRunDrawerOpen,
@@ -80,14 +84,24 @@ export function TopBar() {
 
       <div className="topbar-right">
         {activeBook && (
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setExportModalOpen(true)}
-            title={t('export')}
-          >
-            <Download size={14} />
-            {t('export')}
-          </button>
+          <>
+            <button
+              className={`btn btn-sm ${focusMode ? 'btn-primary' : 'btn-ghost'}`}
+              onClick={toggleFocusMode}
+              title={focusMode ? '退出专注模式 (⌘\\)' : '专注写作模式 (⌘\\)'}
+            >
+              {focusMode ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              <span>{focusMode ? '退出专注' : '专注'}</span>
+            </button>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => setExportModalOpen(true)}
+              title={t('export')}
+            >
+              <Download size={14} />
+              {t('export')}
+            </button>
+          </>
         )}
 
         <button className="btn btn-sm" onClick={() => setCommandOpen(true)} title="⌘K / Ctrl+K">

@@ -5,6 +5,7 @@ use crate::llm::adapters::{
 };
 use crate::llm::network::{build_http_client, is_local_or_lan_url};
 use crate::llm::types::{LlmHealthResult, LlmMessage, LlmProtocol, ModelConfig, ProxyConfig};
+use crate::llm::usage::LlmUsageStats;
 use crate::security::keyring_store;
 use futures_util::StreamExt;
 use reqwest::RequestBuilder;
@@ -292,9 +293,18 @@ pub async fn test_connection(model: &ModelConfig, proxy: &ProxyConfig) -> AppRes
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamCompletionOutcome {
+    pub text: String,
+    pub usage: LlmUsageStats,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+}
+
 /// 发起多协议 SSE 流式补全，支持：
 /// - CancellationToken 即时中断并保留已生成内容；
 /// - 将 reasoning_content / thinking / thought 实时包装为 `<think>...</think>` 推送，前端可流式展示思考过程；
+/// - 采集物理级用量（input/output/cached tokens）、首字延迟（TTFT）与总耗时；
 /// - 原始字节行缓冲（避免跨包切分中文 UTF-8 字符导致乱码）；
 /// - 收到 `[DONE]` / `message_stop` 立即结束（避免 keep-alive 长连接挂起卡死）；
 /// - 单包空闲超时保护（防止半开连接无限卡住）。
@@ -304,10 +314,11 @@ pub async fn stream_completion<F>(
     messages: &[LlmMessage],
     cancel: CancellationToken,
     mut on_delta: F,
-) -> AppResult<String>
+) -> AppResult<StreamCompletionOutcome>
 where
     F: FnMut(&str, &str),
 {
+    let started = Instant::now();
     let api_key = load_api_key(model);
     let url = completion_url(model, api_key.as_deref());
     let is_local = model.is_local || is_local_or_lan_url(&url);
@@ -349,33 +360,47 @@ where
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut accumulated = String::new();
     let mut in_reasoning = false;
+    let mut usage = LlmUsageStats::default();
+    let mut ttft_ms: Option<u64> = None;
 
-    let emit = |piece: &str, acc: &mut String, cb: &mut F| {
+    let emit = |piece: &str, acc: &mut String, ttft: &mut Option<u64>, cb: &mut F| {
         if piece.is_empty() {
             return;
+        }
+        if ttft.is_none() {
+            *ttft = Some(started.elapsed().as_millis() as u64);
         }
         acc.push_str(piece);
         cb(piece, acc.as_str());
     };
 
-    let handle_line = |line: &str, acc: &mut String, in_think: &mut bool, cb: &mut F| -> bool {
+    let handle_line = |line: &str,
+                       acc: &mut String,
+                       in_think: &mut bool,
+                       usage_acc: &mut LlmUsageStats,
+                       ttft: &mut Option<u64>,
+                       cb: &mut F|
+     -> bool {
         let Some(data) = line.strip_prefix("data:") else {
             return false;
         };
         let parts = extract_sse_parts(model.protocol, data);
+        if let Some(u) = parts.usage.as_ref() {
+            usage_acc.merge_from(u);
+        }
         if let Some(thinking) = parts.thinking.as_deref() {
             if !*in_think {
-                emit("<think>", acc, cb);
+                emit("<think>", acc, ttft, cb);
                 *in_think = true;
             }
-            emit(thinking, acc, cb);
+            emit(thinking, acc, ttft, cb);
         }
         if let Some(content) = parts.content.as_deref() {
             if *in_think {
-                emit("</think>\n", acc, cb);
+                emit("</think>\n", acc, ttft, cb);
                 *in_think = false;
             }
-            emit(content, acc, cb);
+            emit(content, acc, ttft, cb);
         }
         parts.done
     };
@@ -410,7 +435,14 @@ where
                 line_bytes.pop();
             }
             let line = String::from_utf8_lossy(&line_bytes);
-            if handle_line(&line, &mut accumulated, &mut in_reasoning, &mut on_delta) {
+            if handle_line(
+                &line,
+                &mut accumulated,
+                &mut in_reasoning,
+                &mut usage,
+                &mut ttft_ms,
+                &mut on_delta,
+            ) {
                 break 'outer;
             }
         }
@@ -419,12 +451,30 @@ where
     // 处理末尾不带换行符的残余数据行
     if !raw_buf.is_empty() {
         let line = String::from_utf8_lossy(&raw_buf);
-        let _ = handle_line(line.trim_end_matches('\r'), &mut accumulated, &mut in_reasoning, &mut on_delta);
+        let _ = handle_line(
+            line.trim_end_matches('\r'),
+            &mut accumulated,
+            &mut in_reasoning,
+            &mut usage,
+            &mut ttft_ms,
+            &mut on_delta,
+        );
     }
 
     if in_reasoning {
-        emit("</think>\n", &mut accumulated, &mut on_delta);
+        emit("</think>\n", &mut accumulated, &mut ttft_ms, &mut on_delta);
     }
 
-    Ok(accumulated)
+    if usage.total_tokens.is_none() {
+        if let (Some(i), Some(o)) = (usage.input_tokens, usage.output_tokens) {
+            usage.total_tokens = Some(i + o);
+        }
+    }
+
+    Ok(StreamCompletionOutcome {
+        text: accumulated,
+        usage,
+        ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
 }

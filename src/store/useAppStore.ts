@@ -5,19 +5,24 @@ import {
   AppSettings,
   ArchitectureSuggestion,
   AssistantActionItem,
+  AssistantContextPin,
   AssistantMessage,
+  AssistantToolTrace,
   BookArchitecture,
   BookCoverConfig,
   BookProject,
   BookSetup,
+  BookVolume,
   BlueprintSuggestion,
   ChapterBlueprint,
   ChapterRecord,
   CharacterProfile,
   CharacterProposal,
   CharacterRelation,
+  FactLedgerEntry,
   FieldCandidateItem,
   GenerationRun,
+  KeyItemEntry,
   KnowledgeDoc,
   MaterialRole,
   ModelConfig,
@@ -39,6 +44,7 @@ import {
 import { INITIAL_BOOKS, INITIAL_RUNS, INITIAL_SETTINGS } from '../data/mockSeed';
 import { chunkTextByParagraph, countChineseAndWords, uid } from '../utils/format';
 import { mergeDiffBlocks } from '../utils/diff';
+import { replaceAcrossEditableChapters } from '../utils/editorHelpers';
 import { filterSurvivingIssuesForDrift } from '../utils/paragraphPatch';
 import { detectStyleLeaks, selectStyleSamplesByQuantile } from '../utils/styleSample';
 import {
@@ -72,6 +78,18 @@ import {
   runAssistantActions,
   splitAssistantActionBlock,
 } from '../services/assistantActions';
+import {
+  buildContextPinsSection,
+  buildReadToolsProtocolPrompt,
+  executeAgentReadTools,
+  KnowledgeLaneSearcher,
+  splitAssistantReadBlock,
+} from '../services/agentReadTools';
+import {
+  buildChoiceProtocolPrompt,
+  formatChoiceSubmission,
+  splitAssistantChoiceBlock,
+} from '../utils/agentChoices';
 import { splitThinkContent, stripThinkTags } from '../utils/thinkFilter';
 import { extractContextWindowFromError, resolveContextWindow } from '../utils/contextWindow';
 import { classifyReviewQuotes } from '../utils/quoteAnchor';
@@ -84,6 +102,11 @@ import {
   WritingLang,
 } from '../utils/promptTemplates';
 import { splitFieldCandidateBlocks } from '../utils/fieldCandidates';
+import {
+  formatAntiAiRulesForPrompt,
+  resolveEffectiveAntiAiRuleIds,
+} from '../utils/antiAiRules';
+import { partitionStorySecretsForChapter } from '../utils/storySecrets';
 import { translateErrorCode } from '../i18n';
 
 const STORAGE_KEY = 'inkwell-studio-state-v3';
@@ -271,8 +294,12 @@ function buildAssistantSystemPrompt(
   activeChapterNumber: number,
   includeContext: boolean,
   globalTemplates?: AppSettings['promptTemplates'],
+  contextPins: AssistantContextPin[] = [],
 ): string {
   const actionSpec = buildActionProtocolPrompt(books);
+  const choiceSpec = buildChoiceProtocolPrompt();
+  const readToolsSpec = buildReadToolsProtocolPrompt(book, activeChapterNumber);
+  const pinsSection = buildContextPinsSection(book, contextPins, activeChapterNumber);
   const lang: WritingLang = book?.setup.writingLanguage === 'en' ? 'en' : 'zh';
   const resolved = resolvePromptTemplate(
     'assistant',
@@ -285,8 +312,13 @@ function buildAssistantSystemPrompt(
     return [
       resolved.effectiveSystemPrompt,
       '严格遵循作者主导原则：绝不删除作品或覆盖已定稿正文。',
+      pinsSection,
+      readToolsSpec,
       actionSpec,
-    ].join('\n\n');
+      choiceSpec,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
   }
 
   const isEn = lang === 'en';
@@ -302,6 +334,16 @@ function buildAssistantSystemPrompt(
   lines.push(`- 题材：${book.setup.genre || '未设定'} | 目标：${book.setup.targetChapters} 章 × ${book.setup.wordsPerChapter} 字`);
   if (book.setup.logline) lines.push(`- 梗概：${book.setup.logline}`);
   if (book.setup.styleNotes) lines.push(`- 文风约束：${book.setup.styleNotes}`);
+  const activeDirectives = (book.setup.steeringDirectives ?? [])
+    .filter((d) => d.enabled && d.text.trim())
+    .map((d) => `  - ${d.text.trim()}`);
+  if (activeDirectives.length > 0) {
+    lines.push(`- 作者长期写作叮嘱（高优先级遵守）：\n${activeDirectives.join('\n')}`);
+  }
+  const antiAiText = formatAntiAiRulesForPrompt(book.setup.antiAiRuleIds, lang);
+  if (antiAiText) {
+    lines.push(antiAiText);
+  }
   if (book.architecture.premise) {
     lines.push(`- 故事前提：${book.architecture.premise.slice(0, 600)}`);
   }
@@ -384,7 +426,14 @@ function buildAssistantSystemPrompt(
     lines.push(`- 知识库创作资料道（共 ${kbAuthorDocs.length} 篇，拆书参考已硬隔离）：\n${kbLines.join('\n')}`);
   }
 
+  if (pinsSection) {
+    lines.push(pinsSection);
+  }
+  if (readToolsSpec) {
+    lines.push(readToolsSpec);
+  }
   lines.push(actionSpec);
+  lines.push(choiceSpec);
   return lines.join('\n');
 }
 function buildFieldAssistantSystemPrompt(
@@ -520,6 +569,51 @@ function buildBlueprintCheckAssistantSystemPrompt(
     `【故事秘密与知情边界】\n${secretsSummary}`,
     `【全部章节蓝图（共 ${book.blueprints.length} 章${focusChapterNumber ? `，当前正在查看第 ${focusChapterNumber} 章` : ''}）】\n${blueprintsSummary}`,
     planningSkills.length ? `【激活规划写作规则】\n${planningSkills.join('\n\n')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function buildCharacterChatSystemPrompt(
+  book: BookProject,
+  characterId: string,
+  asOfChapter: number,
+): string {
+  const char = book.characters.find((c) => c.id === characterId);
+  if (!char) {
+    return '你正在以小说角色口吻与作者对话，请保持人物自然语气。';
+  }
+  const latest = [...char.timeline]
+    .filter((t) => t.effectiveChapter <= asOfChapter)
+    .sort((a, b) => b.effectiveChapter - a.effectiveChapter)[0];
+  const rels = char.relations.filter((r) => r.effectiveChapter <= asOfChapter);
+  const secPart = partitionStorySecretsForChapter(book.storySecrets, asOfChapter, char.id);
+  const antiAiText = formatAntiAiRulesForPrompt(
+    book.setup.antiAiRuleIds,
+    book.setup.writingLanguage === 'en' ? 'en' : 'zh',
+  );
+
+  return [
+    `你现在完全进入《${book.title}》中的角色「${char.name}」（${char.role}），正以第 ${asOfChapter} 章的时间点直接与作者对话。`,
+    '【扮演原则】',
+    '1. 始终以第一人称和符合人物身份、时代与性格的真实口吻回应，禁止跳戏成 AI 助手或分析报告。',
+    '2. 严格遵守下方的视角已知边界：对于「未知秘密」中的任何真相，你一无所知，绝不可说破、猜中或暗示。',
+    '3. 回应保持简洁有画面感（100–300 字为宜），自然流露你的执念、防备、潜台词或当下处境。',
+    `\n【你的档案】\n- 姓名：${char.name}${char.aliases.length ? `（别名：${char.aliases.join('、')}）` : ''}\n- 简介：${char.summary || '暂无'}\n- 性格特征：${char.traits || '暂无'}\n- 背景：${char.background || '暂无'}`,
+    latest
+      ? `【截至第 ${asOfChapter} 章你的处境】位置=${latest.location || '未知'}；身体=${latest.physicalState || '平稳'}；心理=${latest.mentalState || '—'}；近况=${latest.summary}`
+      : `【截至第 ${asOfChapter} 章】按初始设定状态出场。`,
+    rels.length > 0
+      ? `【你当下的人际关系】${rels.map((r) => `对${r.targetName}：${r.label}`).join('；')}`
+      : '',
+    secPart.knownFacts.length > 0
+      ? `【你已知的真相】${secPart.knownFacts.map((s) => `${s.title}（${s.fact}）`).join('；')}`
+      : '',
+    secPart.protectedSecrets.length > 0
+      ? `【你绝对不知道的秘密（严禁透露或暗示）】${secPart.protectedSecrets.map((s) => s.title).join('、')}`
+      : '',
+    book.setup.styleNotes ? `【全书语感基调】${book.setup.styleNotes}` : '',
+    antiAiText,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -781,13 +875,14 @@ async function invokeDesktopLlmStream(params: {
 
 export interface AssistantFieldTarget {
   threadKey: string;
-  mode: 'field' | 'blueprint-check' | 'knowledge-qa' | 'run-monitor';
+  mode: 'field' | 'blueprint-check' | 'knowledge-qa' | 'run-monitor' | 'character-chat';
   fieldLabel: string;
   currentText: string;
   draftPrompt: string;
   onApply?: (nextText: string) => void;
   allowActions?: boolean;
   focusChapterNumber?: number;
+  characterId?: string;
   runId?: string;
   nonce: number;
 }
@@ -804,8 +899,9 @@ interface AppState {
   activeBookId: string | null;
   activeStage: WorkspaceStage;
   activeChapterNumber: number;
+  focusMode: boolean;
   runDrawerOpen: boolean;
-  runDrawerTab: 'active' | 'history' | 'diagnostics';
+  runDrawerTab: 'active' | 'history' | 'diagnostics' | 'usage';
   assistantOpen: boolean;
   assistantThreads: Record<string, AssistantMessage[]>;
   assistantFieldThreads: Record<string, AssistantMessage[]>;
@@ -814,6 +910,7 @@ interface AppState {
   assistantAutoExecute: boolean;
   assistantModelId: string;
   assistantFieldTarget: AssistantFieldTarget | null;
+  assistantContextPins: AssistantContextPin[];
   settingsOpen: boolean;
   settingsTab: 'backup' | 'models' | 'routing' | 'prompts' | 'skills' | 'proxy' | 'appearance' | 'about';
   commandOpen: boolean;
@@ -839,7 +936,12 @@ interface AppState {
   closeBook: () => void;
   setStage: (stage: WorkspaceStage) => void;
   setActiveChapterNumber: (n: number) => void;
-  setRunDrawerOpen: (open: boolean, tab?: 'active' | 'history' | 'diagnostics') => void;
+  setFocusMode: (open: boolean) => void;
+  toggleFocusMode: () => void;
+  setRunDrawerOpen: (
+    open: boolean,
+    tab?: 'active' | 'history' | 'diagnostics' | 'usage',
+  ) => void;
   setAssistantOpen: (open: boolean) => void;
   toggleAssistant: () => void;
   openAssistantForField: (
@@ -860,6 +962,11 @@ interface AppState {
     autoSend?: boolean,
     customPrompt?: string,
   ) => void;
+  openAssistantForCharacterChat: (
+    bookId: string,
+    characterId: string,
+    asOfChapter: number,
+  ) => void;
   openAssistantForRun: (runId: string) => void;
   clearAssistantFieldTarget: () => void;
   setAssistantIncludeContext: (include: boolean) => void;
@@ -867,6 +974,15 @@ interface AppState {
   setAssistantModelId: (modelId: string) => void;
   clearAssistantThread: (threadKey?: string) => void;
   sendAssistantMessage: (prompt: string) => Promise<void>;
+  submitAssistantChoice: (
+    threadKey: string,
+    messageId: string,
+    selectedOptionIds: string[],
+    otherText: string,
+  ) => Promise<void>;
+  addAssistantContextPin: (pin: Omit<AssistantContextPin, 'id'>) => void;
+  removeAssistantContextPin: (pinId: string) => void;
+  clearAssistantContextPins: () => void;
   executeAssistantMessageActions: (threadKey: string, messageId: string) => void;
   undoAssistantMessageActions: (threadKey: string, messageId: string) => Promise<void>;
   dismissAssistantMessageActions: (threadKey: string, messageId: string) => void;
@@ -913,8 +1029,17 @@ interface AppState {
   updateBookCover: (bookId: string, cover: BookCoverConfig) => void;
   deleteBook: (bookId: string) => void;
 
-  // Setup & Secrets & Architecture
+  // Setup & Secrets & Architecture & Ledgers
   updateSetup: (bookId: string, patch: Partial<BookSetup>) => void;
+  toggleAntiAiRule: (bookId: string, ruleId: string) => void;
+  addSteeringDirective: (bookId: string, text: string) => void;
+  toggleSteeringDirective: (bookId: string, directiveId: string) => void;
+  deleteSteeringDirective: (bookId: string, directiveId: string) => void;
+  upsertFactEntry: (bookId: string, entry: FactLedgerEntry) => void;
+  confirmFactEntry: (bookId: string, factId: string, confirmed: boolean) => void;
+  deleteFactEntry: (bookId: string, factId: string) => void;
+  upsertKeyItem: (bookId: string, item: KeyItemEntry) => void;
+  deleteKeyItem: (bookId: string, itemId: string) => void;
   upsertStorySecret: (bookId: string, secret: StorySecret) => void;
   deleteStorySecret: (bookId: string, secretId: string) => void;
   updateArchitecture: (bookId: string, patch: Partial<BookArchitecture>) => void;
@@ -951,7 +1076,9 @@ interface AppState {
   deferThread: (bookId: string, threadId: string, delta: number) => void;
   deleteThread: (bookId: string, threadId: string) => void;
 
-  // Blueprints & Ripple Patch
+  // Blueprints & Ripple Patch & Volumes
+  upsertVolume: (bookId: string, volume: BookVolume) => void;
+  deleteVolume: (bookId: string, volumeId: string) => void;
   addBlueprint: (bookId: string) => number;
   updateBlueprint: (
     bookId: string,
@@ -985,6 +1112,16 @@ interface AppState {
   // Chapters & Post-Finalize Pipeline
   ensureChapter: (bookId: string, chapterNumber: number) => ChapterRecord;
   updateChapterContent: (bookId: string, chapterNumber: number, content: string) => void;
+  replaceAcrossChapters: (
+    bookId: string,
+    query: string,
+    replacement: string,
+  ) => {
+    totalReplaced: number;
+    updatedChapterCount: number;
+    skippedFinalizedChapters: number;
+    skippedFinalizedMatches: number;
+  };
   updateChapterTitle: (bookId: string, chapterNumber: number, title: string) => void;
   updateChapterBeatSheet: (bookId: string, chapterNumber: number, beatSheet: string) => void;
   finalizeChapter: (bookId: string, chapterNumber: number, simulateFailStep?: boolean) => void;
@@ -1163,6 +1300,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeBookId: null,
   activeStage: 'chapters',
   activeChapterNumber: 3,
+  focusMode: false,
   runDrawerOpen: false,
   runDrawerTab: 'active',
   assistantOpen: false,
@@ -1173,6 +1311,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   assistantAutoExecute: true,
   assistantModelId: '',
   assistantFieldTarget: null,
+  assistantContextPins: [],
   settingsOpen: false,
   settingsTab: 'models',
   commandOpen: false,
@@ -1372,15 +1511,31 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       activeBookId: null,
       activeLeaseId: null,
+      focusMode: false,
       settingsOpen: false,
       pendingDiff: null,
       assistantFieldTarget: null,
+      assistantContextPins: [],
       trashDrawerOpen: false,
       rippleDraft: null,
     });
   },
   setStage: (stage) => set({ activeStage: stage, settingsOpen: false, pendingDiff: null }),
   setActiveChapterNumber: (n) => set({ activeChapterNumber: n, settingsOpen: false, pendingDiff: null }),
+  setFocusMode: (open) =>
+    set((s) => ({
+      focusMode: open,
+      assistantOpen: open ? false : s.assistantOpen,
+    })),
+  toggleFocusMode: () =>
+    set((s) => {
+      if (!s.activeBookId) return s;
+      const next = !s.focusMode;
+      return {
+        focusMode: next,
+        assistantOpen: next ? false : s.assistantOpen,
+      };
+    }),
   setRunDrawerOpen: (open, tab) =>
     set((s) => ({ runDrawerOpen: open, runDrawerTab: tab ?? s.runDrawerTab })),
   setSettingsOpen: (open, tab) =>
@@ -1813,6 +1968,135 @@ export const useAppStore = create<AppState>((set, get) => ({
     persistState(get);
   },
 
+  toggleAntiAiRule: (bookId, ruleId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const current = resolveEffectiveAntiAiRuleIds(b.setup.antiAiRuleIds);
+        const next = current.includes(ruleId)
+          ? current.filter((id) => id !== ruleId)
+          : [...current, ruleId];
+        return {
+          ...b,
+          setup: { ...b.setup, antiAiRuleIds: next },
+        };
+      }),
+    }));
+    persistState(get);
+  },
+
+  addSteeringDirective: (bookId, rawText) => {
+    const text = rawText.trim();
+    if (!text) return;
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const existing = b.setup.steeringDirectives ?? [];
+        if (existing.some((d) => d.text.trim() === text)) return b;
+        return {
+          ...b,
+          setup: {
+            ...b.setup,
+            steeringDirectives: [
+              { id: uid('dir'), text, enabled: true, createdAt: new Date().toISOString() },
+              ...existing,
+            ],
+          },
+        };
+      }),
+    }));
+    persistState(get);
+    get().pushToast('已保存长期写作叮嘱，后续章节自动生效', 'success');
+  },
+
+  toggleSteeringDirective: (bookId, directiveId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        setup: {
+          ...b.setup,
+          steeringDirectives: (b.setup.steeringDirectives ?? []).map((d) =>
+            d.id === directiveId ? { ...d, enabled: !d.enabled } : d,
+          ),
+        },
+      })),
+    }));
+    persistState(get);
+  },
+
+  deleteSteeringDirective: (bookId, directiveId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        setup: {
+          ...b.setup,
+          steeringDirectives: (b.setup.steeringDirectives ?? []).filter(
+            (d) => d.id !== directiveId,
+          ),
+        },
+      })),
+    }));
+    persistState(get);
+  },
+
+  upsertFactEntry: (bookId, entry) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const list = b.factLedger ?? [];
+        const exists = list.some((f) => f.id === entry.id);
+        const next = exists ? list.map((f) => (f.id === entry.id ? entry : f)) : [entry, ...list];
+        return { ...b, factLedger: next };
+      }),
+    }));
+    persistState(get);
+    get().pushToast(entry.confirmed ? '已记录不可逆硬事实' : '已添加待确认事实', 'success');
+  },
+
+  confirmFactEntry: (bookId, factId, confirmed) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        factLedger: (b.factLedger ?? []).map((f) =>
+          f.id === factId ? { ...f, confirmed } : f,
+        ),
+      })),
+    }));
+    persistState(get);
+    get().pushToast(confirmed ? '已确认写入不可逆事实账本' : '已退回待确认状态', 'info');
+  },
+
+  deleteFactEntry: (bookId, factId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        factLedger: (b.factLedger ?? []).filter((f) => f.id !== factId),
+      })),
+    }));
+    persistState(get);
+  },
+
+  upsertKeyItem: (bookId, item) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const list = b.keyItems ?? [];
+        const exists = list.some((k) => k.id === item.id);
+        const next = exists ? list.map((k) => (k.id === item.id ? item : k)) : [item, ...list];
+        return { ...b, keyItems: next };
+      }),
+    }));
+    persistState(get);
+    get().pushToast(`已保存关键器物「${item.name}」`, 'success');
+  },
+
+  deleteKeyItem: (bookId, itemId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        keyItems: (b.keyItems ?? []).filter((k) => k.id !== itemId),
+      })),
+    }));
+    persistState(get);
+    get().pushToast('已移除器物记录', 'info');
+  },
+
   upsertStorySecret: (bookId, secret) => {
     set((s) => ({
       books: mutateBook(s.books, bookId, (b) => {
@@ -2080,6 +2364,35 @@ export const useAppStore = create<AppState>((set, get) => ({
       })),
     }));
     persistState(get);
+  },
+
+  upsertVolume: (bookId, volume) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => {
+        const current = b.volumes ?? [];
+        const exists = current.some((v) => v.id === volume.id);
+        const next = exists
+          ? current.map((v) => (v.id === volume.id ? volume : v))
+          : [...current, volume];
+        return {
+          ...b,
+          volumes: next.sort((a, b2) => a.startChapter - b2.startChapter),
+        };
+      }),
+    }));
+    persistState(get);
+    get().pushToast(`已保存分卷「${volume.title}」`, 'success');
+  },
+
+  deleteVolume: (bookId, volumeId) => {
+    set((s) => ({
+      books: mutateBook(s.books, bookId, (b) => ({
+        ...b,
+        volumes: (b.volumes ?? []).filter((v) => v.id !== volumeId),
+      })),
+    }));
+    persistState(get);
+    get().pushToast('已删除分卷分组（章节正文不受影响）', 'info');
   },
 
   addBlueprint: (bookId) => {
@@ -2517,6 +2830,45 @@ export const useAppStore = create<AppState>((set, get) => ({
     persistState(get);
   },
 
+  replaceAcrossChapters: (bookId, query, replacement) => {
+    const book = get().books.find((b) => b.id === bookId);
+    if (!book || !query) {
+      return {
+        totalReplaced: 0,
+        updatedChapterCount: 0,
+        skippedFinalizedChapters: 0,
+        skippedFinalizedMatches: 0,
+      };
+    }
+    const res = replaceAcrossEditableChapters(book.chapters, query, replacement);
+    if (res.updatedChapters.length > 0) {
+      const patchMap = new Map(res.updatedChapters.map((u) => [u.chapterNumber, u.content]));
+      const now = new Date().toISOString();
+      set((s) => ({
+        books: mutateBook(s.books, bookId, (b) => ({
+          ...b,
+          chapters: b.chapters.map((c) => {
+            const nextContent = patchMap.get(c.chapterNumber);
+            if (nextContent === undefined) return c;
+            return {
+              ...c,
+              content: nextContent,
+              status: c.status === 'planned' && nextContent.trim() ? 'draft' : c.status,
+              updatedAt: now,
+            };
+          }),
+        })),
+      }));
+      persistState(get);
+    }
+    return {
+      totalReplaced: res.totalReplaced,
+      updatedChapterCount: res.updatedChapterCount,
+      skippedFinalizedChapters: res.skippedFinalizedChapters,
+      skippedFinalizedMatches: res.skippedFinalizedMatches,
+    };
+  },
+
   updateChapterTitle: (bookId, chapterNumber, title) => {
     set((s) => ({
       books: mutateBook(s.books, bookId, (b) => ({
@@ -2618,8 +2970,31 @@ export const useAppStore = create<AppState>((set, get) => ({
             ]
           : b.blueprintSuggestions;
 
+        const derivedFactText =
+          ch.summary?.trim() ||
+          `第 ${chapterNumber} 章《${ch.title}》已完成定稿：${ch.content.replace(/\s+/g, ' ').trim().slice(0, 64)}……`;
+        const existingFacts = b.factLedger ?? [];
+        const hasDerivedForChapter = existingFacts.some(
+          (f) => f.chapterNumber === chapterNumber && f.source === 'derived',
+        );
+        const nextFactLedger = hasDerivedForChapter
+          ? existingFacts
+          : [
+              {
+                id: uid('fact'),
+                chapterNumber,
+                category: 'completed' as const,
+                text: derivedFactText,
+                source: 'derived' as const,
+                confirmed: false,
+                createdAt: now,
+              },
+              ...existingFacts,
+            ];
+
         return {
           ...b,
+          factLedger: nextFactLedger,
           blueprintSuggestions: nextBpSuggestions,
           chapters: b.chapters.map((c) =>
             c.chapterNumber === chapterNumber
@@ -5266,6 +5641,28 @@ export const useAppStore = create<AppState>((set, get) => ({
       void get().sendAssistantMessage(promptText);
     }
   },
+  openAssistantForCharacterChat: (bookId, characterId, asOfChapter) => {
+    const book = get().books.find((b) => b.id === bookId);
+    const char = book?.characters.find((c) => c.id === characterId);
+    if (!book || !char) return;
+    const ch = Math.max(1, asOfChapter);
+    const threadKey = `field:${bookId}:char_chat_${characterId}`;
+    set((s) => ({
+      assistantOpen: true,
+      assistantIncludeContext: true,
+      assistantFieldTarget: {
+        threadKey,
+        mode: 'character-chat',
+        fieldLabel: `和 ${char.name} 聊聊（第 ${ch} 章）`,
+        currentText: '',
+        draftPrompt: '',
+        allowActions: false,
+        focusChapterNumber: ch,
+        characterId,
+        nonce: (s.assistantFieldTarget?.nonce ?? 0) + 1,
+      },
+    }));
+  },
   openAssistantForRun: (runId) => {
     const run = get().runs.find((r) => r.id === runId);
     if (!run) return;
@@ -5315,11 +5712,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       addCharacter: (bid, name, role) => get().addCharacter(bid, name, role),
       updateCharacter: (bid, cid, patch) => get().updateCharacter(bid, cid, patch),
       addThread: (bid, th) => get().addThread(bid, th),
+      updateThread: (bid, tid, patch) => get().updateThread(bid, tid, patch),
       upsertStorySecret: (bid, sec) => get().upsertStorySecret(bid, sec),
       addBlueprint: (bid) => get().addBlueprint(bid),
       updateBlueprint: (bid, ch, patch) => get().updateBlueprint(bid, ch, patch),
       addKnowledgeDoc: (bid, title, content, role) =>
         get().addKnowledgeDoc(bid, title, content, role),
+      addSteeringDirective: (bid, text) => get().addSteeringDirective(bid, text),
       startDraftGeneration: (bid, ch, modelId, note) =>
         get().startDraftGeneration(bid, ch, modelId ?? get().settings.defaultModelId, note ?? ''),
       startReviewGeneration: (bid, ch) => get().startReviewGeneration(bid, ch),
@@ -5610,6 +6009,80 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (mainRes.changed) persistState(get);
   },
 
+  addAssistantContextPin: (pin) =>
+    set((s) => {
+      const exists = s.assistantContextPins.some(
+        (p) => p.kind === pin.kind && p.refId === pin.refId,
+      );
+      if (exists) return s;
+      return {
+        assistantContextPins: [...s.assistantContextPins.slice(-5), { ...pin, id: uid('pin') }],
+      };
+    }),
+
+  removeAssistantContextPin: (pinId) =>
+    set((s) => ({
+      assistantContextPins: s.assistantContextPins.filter((p) => p.id !== pinId),
+    })),
+
+  clearAssistantContextPins: () => set({ assistantContextPins: [] }),
+
+  submitAssistantChoice: async (threadKey, messageId, selectedOptionIds, otherText) => {
+    const state = get();
+    if (state.assistantStreamingThreadKey) {
+      state.pushToast('AI 助手正在回复中，请先等待完成或点击「停止」', 'info');
+      return;
+    }
+    const isFieldThread = threadKey.startsWith('field:');
+    const thread = isFieldThread
+      ? (state.assistantFieldThreads[threadKey] ?? [])
+      : (state.assistantThreads[threadKey] ?? []);
+    const targetMsg = thread.find((m) => m.id === messageId);
+    if (!targetMsg?.choices) return;
+
+    const { replyText, selectedLabels, trimmedOther } = formatChoiceSubmission(
+      targetMsg.choices,
+      selectedOptionIds,
+      otherText,
+    );
+    if (!replyText) return;
+
+    const submittedAt = new Date().toISOString();
+    const patchMsg = (list: AssistantMessage[]) =>
+      list.map((m) =>
+        m.id === messageId && m.choices
+          ? {
+              ...m,
+              choices: {
+                ...m.choices,
+                submittedLabels: selectedLabels,
+                submittedOtherText: trimmedOther || undefined,
+                submittedAt,
+              },
+            }
+          : m,
+      );
+
+    if (isFieldThread) {
+      set((s) => ({
+        assistantFieldThreads: {
+          ...s.assistantFieldThreads,
+          [threadKey]: patchMsg(s.assistantFieldThreads[threadKey] ?? []),
+        },
+      }));
+    } else {
+      set((s) => ({
+        assistantThreads: {
+          ...s.assistantThreads,
+          [threadKey]: patchMsg(s.assistantThreads[threadKey] ?? []),
+        },
+      }));
+      persistState(get);
+    }
+
+    await get().sendAssistantMessage(replyText);
+  },
+
   sendAssistantMessage: async (rawPrompt) => {
     const prompt = rawPrompt.trim();
     if (!prompt) return;
@@ -5623,6 +6096,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const isFieldMode = Boolean(fieldTarget);
     const threadKey = fieldTarget ? fieldTarget.threadKey : (state.activeBookId ?? '__global__');
     const activeBook = state.books.find((b) => b.id === state.activeBookId);
+    const pinnedForTurn = !isFieldMode && activeBook ? [...state.assistantContextPins] : [];
     const chosenModel = resolveModelForStage(
       state.settings,
       undefined,
@@ -5640,6 +6114,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       content: prompt,
       createdAt: now,
       status: 'done',
+      contextPins: pinnedForTurn.length > 0 ? pinnedForTurn : undefined,
     };
     const assistantMsgId = uid('amsg');
     const placeholderMsg: AssistantMessage = {
@@ -5681,6 +6156,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => ({
         assistantOpen: true,
         assistantStreamingThreadKey: threadKey,
+        assistantContextPins: [],
         assistantThreads: {
           ...s.assistantThreads,
           [threadKey]: [...(s.assistantThreads[threadKey] ?? []), userMsg, placeholderMsg],
@@ -5741,7 +6217,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const systemPrompt =
-      fieldTarget && fieldTarget.mode === 'blueprint-check' && activeBook
+      fieldTarget && fieldTarget.mode === 'character-chat' && activeBook && fieldTarget.characterId
+        ? buildCharacterChatSystemPrompt(
+            activeBook,
+            fieldTarget.characterId,
+            fieldTarget.focusChapterNumber ?? state.activeChapterNumber,
+          )
+        : fieldTarget && fieldTarget.mode === 'blueprint-check' && activeBook
         ? buildBlueprintCheckAssistantSystemPrompt(
             activeBook,
             fieldTarget.focusChapterNumber ?? state.activeChapterNumber,
@@ -5767,22 +6249,59 @@ export const useAppStore = create<AppState>((set, get) => ({
                 state.activeChapterNumber,
                 state.assistantIncludeContext,
                 state.settings.promptTemplates,
+                pinnedForTurn,
               );
 
     const actionsEnabledForTurn = !isFieldMode || Boolean(fieldTarget?.allowActions);
+    const isPureFieldMode = Boolean(fieldTarget && fieldTarget.mode === 'field');
 
     if (isTauriRuntime() && desktopModel) {
       let accumulated = '';
       let finishedStatus: AssistantMessage['status'] = 'done';
       let errorMessage: string | undefined;
       let myNativeRunId: string | null = null;
+      const collectedTraces: AssistantToolTrace[] = [];
+
+      const turnMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+        { role: 'system', content: systemPrompt },
+        ...historyForLlm,
+        { role: 'user', content: prompt },
+      ];
+
+      const desktopKnowledgeSearcher: KnowledgeLaneSearcher = async (bookArg, q, scopeCh) => {
+        try {
+          const res = await backendClient.searchKnowledgeLanes(bookArg.id, q, scopeCh, true);
+          if (res) {
+            return [
+              ...res.authorMaterial.map((h) => ({
+                docTitle: h.docTitle,
+                materialRole: 'author-material' as const,
+                snippet: h.snippet,
+              })),
+              ...res.finalizedChapter.map((h) => ({
+                docTitle: h.docTitle,
+                materialRole: 'finalized-chapter' as const,
+                sourceChapter: h.sourceChapter,
+                snippet: h.snippet,
+              })),
+            ];
+          }
+        } catch {
+          // fallback to local search inside executeAgentReadTools if needed
+        }
+        return [];
+      };
 
       const scheduleDeltaFlush = () => {
         if (assistantDeltaFlushRaf !== null) return;
         assistantDeltaFlushRaf = window.requestAnimationFrame(() => {
           assistantDeltaFlushRaf = null;
           if (assistantCancelledSessions.has(mySessionId)) return;
-          updateAssistantMsg({ content: accumulated, status: 'streaming' });
+          updateAssistantMsg({
+            content: accumulated,
+            status: 'streaming',
+            toolTraces: collectedTraces.length > 0 ? [...collectedTraces] : undefined,
+          });
         });
       };
 
@@ -5793,108 +6312,150 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       };
 
-      try {
-        await backendClient.startLlmStreamRun({
-          bookId: state.activeBookId ?? '__assistant__',
-          chapterNumber: activeBook ? state.activeChapterNumber : undefined,
-          title: fieldTarget ? `字段微调 · ${fieldTarget.fieldLabel}` : 'AI 助手对话',
-          model: {
-            id: desktopModel.id,
-            name: desktopModel.name,
-            protocol: desktopModel.protocol,
-            baseUrl: desktopModel.baseUrl,
-            modelName: desktopModel.modelName,
-            contextWindow: desktopModel.contextWindow,
-            isLocal: desktopModel.isLocal,
-          },
-          proxy: state.settings.proxy,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            ...historyForLlm,
-            { role: 'user', content: prompt },
-          ],
-          onEvent: (event) => {
-            if (event.kind === 'started') {
-              myNativeRunId = event.run_id;
-              if (assistantCancelledSessions.has(mySessionId)) {
-                void backendClient.cancelRun(event.run_id).catch(() => {});
+      const maxReadRounds = !isPureFieldMode && activeBook ? 2 : 0;
+
+      for (let round = 0; round <= maxReadRounds; round += 1) {
+        accumulated = '';
+        finishedStatus = 'done';
+        errorMessage = undefined;
+        myNativeRunId = null;
+
+        try {
+          await backendClient.startLlmStreamRun({
+            bookId: state.activeBookId ?? '__assistant__',
+            chapterNumber: activeBook ? state.activeChapterNumber : undefined,
+            title: fieldTarget ? `字段微调 · ${fieldTarget.fieldLabel}` : 'AI 助手对话',
+            model: {
+              id: desktopModel.id,
+              name: desktopModel.name,
+              protocol: desktopModel.protocol,
+              baseUrl: desktopModel.baseUrl,
+              modelName: desktopModel.modelName,
+              contextWindow: desktopModel.contextWindow,
+              isLocal: desktopModel.isLocal,
+            },
+            proxy: state.settings.proxy,
+            messages: turnMessages,
+            onEvent: (event) => {
+              if (event.kind === 'started') {
+                myNativeRunId = event.run_id;
+                if (assistantCancelledSessions.has(mySessionId)) {
+                  void backendClient.cancelRun(event.run_id).catch(() => {});
+                  return;
+                }
+                if (assistantActiveSessionId === mySessionId) {
+                  assistantNativeRunId = event.run_id;
+                }
                 return;
               }
-              if (assistantActiveSessionId === mySessionId) {
-                assistantNativeRunId = event.run_id;
+              if (assistantCancelledSessions.has(mySessionId)) {
+                return;
               }
-              return;
+              if (event.kind === 'delta' && event.delta) {
+                accumulated += event.delta;
+                scheduleDeltaFlush();
+                return;
+              }
+              if (event.kind === 'completed') {
+                cancelDeltaFlush();
+                accumulated = event.text ?? accumulated;
+                finishedStatus = 'done';
+                return;
+              }
+              if (event.kind === 'cancelled') {
+                cancelDeltaFlush();
+                accumulated = event.recovery_candidate ?? accumulated;
+                finishedStatus = 'cancelled';
+                return;
+              }
+              if (event.kind === 'failed') {
+                cancelDeltaFlush();
+                accumulated = event.recovery_candidate ?? accumulated;
+                finishedStatus = 'error';
+                errorMessage = translateErrorCode(
+                  get().settings.locale,
+                  event.error_code ?? 'INTERNAL_ERROR',
+                );
+              }
+            },
+          });
+        } catch (err) {
+          cancelDeltaFlush();
+          const { code, detail } = extractBackendError(err);
+          if (code === 'LLM_CANCELLED' || assistantCancelledSessions.has(mySessionId)) {
+            finishedStatus = 'cancelled';
+          } else {
+            if (code === 'LLM_CONTEXT_TOO_LONG' && desktopModel) {
+              get().learnModelContextWindow(desktopModel.id, detail);
             }
-            if (assistantCancelledSessions.has(mySessionId)) {
-              return;
-            }
-            if (event.kind === 'delta' && event.delta) {
-              accumulated += event.delta;
-              scheduleDeltaFlush();
-              return;
-            }
-            if (event.kind === 'completed') {
-              cancelDeltaFlush();
-              accumulated = event.text ?? accumulated;
-              finishedStatus = 'done';
-              return;
-            }
-            if (event.kind === 'cancelled') {
-              cancelDeltaFlush();
-              accumulated = event.recovery_candidate ?? accumulated;
-              finishedStatus = 'cancelled';
-              return;
-            }
-            if (event.kind === 'failed') {
-              cancelDeltaFlush();
-              accumulated = event.recovery_candidate ?? accumulated;
-              finishedStatus = 'error';
-              errorMessage = translateErrorCode(
-                get().settings.locale,
-                event.error_code ?? 'INTERNAL_ERROR',
-              );
-            }
-          },
-        });
-      } catch (err) {
-        cancelDeltaFlush();
-        const { code, detail } = extractBackendError(err);
-        if (code === 'LLM_CANCELLED' || assistantCancelledSessions.has(mySessionId)) {
-          finishedStatus = 'cancelled';
-        } else {
-          if (code === 'LLM_CONTEXT_TOO_LONG' && desktopModel) {
-            get().learnModelContextWindow(desktopModel.id, detail);
+            finishedStatus = 'error';
+            const baseMsg = translateErrorCode(get().settings.locale, code);
+            errorMessage = detail ? `${baseMsg}：${detail}` : baseMsg;
           }
-          finishedStatus = 'error';
-          const baseMsg = translateErrorCode(get().settings.locale, code);
-          errorMessage = detail ? `${baseMsg}：${detail}` : baseMsg;
+        } finally {
+          cancelDeltaFlush();
+          if (myNativeRunId && assistantNativeRunId === myNativeRunId) {
+            assistantNativeRunId = null;
+          }
         }
-      } finally {
-        cancelDeltaFlush();
-        if (myNativeRunId && assistantNativeRunId === myNativeRunId) {
-          assistantNativeRunId = null;
-        }
-      }
 
-      if (assistantCancelledSessions.has(mySessionId)) {
-        assistantCancelledSessions.delete(mySessionId);
-        releaseSessionLock();
-        return;
+        if (assistantCancelledSessions.has(mySessionId)) {
+          assistantCancelledSessions.delete(mySessionId);
+          releaseSessionLock();
+          return;
+        }
+
+        if (finishedStatus !== 'done' || round >= maxReadRounds || !activeBook) {
+          break;
+        }
+
+        const visibleStep = stripThinkTags(accumulated, false);
+        const parsedRead = splitAssistantReadBlock(visibleStep, false);
+        if (parsedRead.calls.length === 0) {
+          break;
+        }
+
+        const freshBook = get().books.find((b) => b.id === activeBook.id) ?? activeBook;
+        const { traces, observationText } = await executeAgentReadTools(
+          parsedRead.calls,
+          freshBook,
+          get().activeChapterNumber,
+          desktopKnowledgeSearcher,
+        );
+        collectedTraces.push(...traces);
+        updateAssistantMsg({
+          content: '',
+          status: 'streaming',
+          toolTraces: [...collectedTraces],
+        });
+        turnMessages.push(
+          { role: 'assistant', content: visibleStep },
+          { role: 'user', content: observationText },
+        );
       }
 
       const visibleOnly = stripThinkTags(accumulated, false);
-      const isPureFieldMode = Boolean(fieldTarget && fieldTarget.mode === 'field');
-      const parsedActions = actionsEnabledForTurn
-        ? splitAssistantActionBlock(visibleOnly).actions
-        : [];
+      const readStrippedVisible = splitAssistantReadBlock(visibleOnly, false).displayText;
+      const actionParsedVisible = actionsEnabledForTurn
+        ? splitAssistantActionBlock(readStrippedVisible)
+        : { displayText: readStrippedVisible, actions: [] as AssistantActionItem[], pendingActionBlock: false };
+      const parsedActions = actionParsedVisible.actions;
+      const choiceParsedVisible = !isPureFieldMode
+        ? splitAssistantChoiceBlock(actionParsedVisible.displayText, false)
+        : { displayText: actionParsedVisible.displayText, choicePrompt: null, pendingChoiceBlock: false };
       const parsedField = isPureFieldMode
-        ? splitFieldCandidateBlocks(visibleOnly, false)
+        ? splitFieldCandidateBlocks(readStrippedVisible, false)
         : null;
-      const strippedRaw = actionsEnabledForTurn
-        ? splitAssistantActionBlock(accumulated).displayText
-        : isPureFieldMode
-          ? splitFieldCandidateBlocks(accumulated, false).displayText
-          : accumulated;
+
+      let strippedRaw = splitAssistantReadBlock(accumulated, false).displayText;
+      if (actionsEnabledForTurn) {
+        strippedRaw = splitAssistantActionBlock(strippedRaw).displayText;
+      }
+      if (!isPureFieldMode) {
+        strippedRaw = splitAssistantChoiceBlock(strippedRaw, false).displayText;
+      } else {
+        strippedRaw = splitFieldCandidateBlocks(strippedRaw, false).displayText;
+      }
 
       let finalCandidates: FieldCandidateItem[] | undefined =
         parsedField && parsedField.candidates.length > 0 ? parsedField.candidates : undefined;
@@ -5933,9 +6494,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             : `已为你准备好 ${finalCandidates.length} 版可直接填入「${fieldTarget?.fieldLabel}」的候选成稿：`
           : parsedActions.length > 0
             ? '已为你整理好以下工作台操作：'
-            : finishedStatus === 'cancelled'
-              ? '（已停止生成）'
-              : '');
+            : choiceParsedVisible.choicePrompt
+              ? '请从下方建议选项中拍板，或填写你的其它想法：'
+              : finishedStatus === 'cancelled'
+                ? '（已停止生成）'
+                : '');
 
       updateAssistantMsg({
         content: finalContent,
@@ -5943,6 +6506,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         errorMessage,
         actions: parsedActions.length > 0 ? parsedActions : undefined,
         fieldCandidates: finalCandidates,
+        choices: choiceParsedVisible.choicePrompt ?? undefined,
+        toolTraces: collectedTraces.length > 0 ? collectedTraces : undefined,
       });
       releaseSessionLock();
       if (!isFieldMode) persistState(get);
@@ -5974,7 +6539,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const wantsCreate = !isFieldMode && /创建|新建/.test(prompt) && /书|小说|作品/.test(prompt);
     const titleMatch = prompt.match(/《([^》]+)》/);
     const reply =
-      fieldTarget?.mode === 'blueprint-check'
+      fieldTarget?.mode === 'character-chat' && activeBook && fieldTarget.characterId
+        ? (() => {
+            const c = activeBook.characters.find((x) => x.id === fieldTarget.characterId);
+            const ch = fieldTarget.focusChapterNumber ?? state.activeChapterNumber;
+            return `（以「${c?.name ?? '角色'}」第 ${ch} 章视角回复）\n\n“你问我怎么看「${prompt.slice(0, 36)}」？眼下我能确认的只有自己亲眼见过的那些事。至于背后还有谁在布局——我不会凭空乱猜，先把眼前这关过了再说。”\n\n*如需让后续章节保持这种说话口吻，可点击下方按钮沉淀为长期写作叮嘱。*`;
+          })()
+        : fieldTarget?.mode === 'blueprint-check'
         ? [
             `### 《${activeBook?.title ?? '当前作品'}》蓝图一致性与视角检查报告`,
             '',
@@ -6042,13 +6613,42 @@ export const useAppStore = create<AppState>((set, get) => ({
             '2. **信息差控制**：先核对在场角色各自的已知情报，确保未入知情名单的角色不会提前说破伏笔。',
             '3. **章末留钩**：结尾留一个可验证的异常细节或未完成选择，自然牵引下一章。',
             '\n*当前为浏览器 Mock 预览；在桌面端配置模型后将实时流式调用真实 AI 模型。*',
+            '```inkwell-choices',
+            JSON.stringify(
+              {
+                question: '你想优先往哪个方向继续推进？',
+                multiSelect: false,
+                allowOther: true,
+                otherPlaceholder: '或直接输入你自己的剧情构思/具体要求…',
+                options: [
+                  {
+                    label: '细化本章冲突与转折',
+                    description: '把核心阻碍落到具体物件与对话试探上',
+                    recommended: true,
+                  },
+                  {
+                    label: '核查角色知情边界与伏笔',
+                    description: '检查在场角色谁知情、谁盲区，防止提前剧透',
+                  },
+                  {
+                    label: '设计 3 个章末悬念钩子',
+                    description: '给出强反转、心理暗涌、器物异象三版结尾',
+                  },
+                ],
+              },
+              null,
+              2,
+            ),
+            '```',
           ].join('\n');
 
     let acc = '';
     try {
       for (const ch of reply) {
         if (controller.signal.aborted) {
-          const partial = isFieldMode ? { displayText: acc } : splitAssistantActionBlock(acc);
+          const partial = isFieldMode
+            ? { displayText: acc }
+            : splitAssistantChoiceBlock(splitAssistantActionBlock(acc).displayText, false);
           updateAssistantMsg({ content: partial.displayText || '（已停止生成）', status: 'cancelled' });
           set({ assistantStreamingThreadKey: null });
           if (!isFieldMode) persistState(get);
@@ -6058,24 +6658,27 @@ export const useAppStore = create<AppState>((set, get) => ({
         updateAssistantMsg({ content: acc, status: 'streaming' });
         await new Promise((r) => setTimeout(r, 10));
       }
-      const isPureFieldMode = Boolean(fieldTarget && fieldTarget.mode === 'field');
-      const parsed = actionsEnabledForTurn
+      const parsedActionsObj = actionsEnabledForTurn
         ? splitAssistantActionBlock(acc)
         : { displayText: acc, actions: [] as AssistantActionItem[] };
+      const parsedChoicesObj = !isPureFieldMode
+        ? splitAssistantChoiceBlock(parsedActionsObj.displayText, false)
+        : { displayText: parsedActionsObj.displayText, choicePrompt: null };
       const parsedField = isPureFieldMode ? splitFieldCandidateBlocks(acc, false) : null;
       const finalDisplay = isPureFieldMode
         ? parsedField?.displayText || `已为你生成候选成稿：`
-        : parsed.displayText || '已整理可执行操作：';
+        : parsedChoicesObj.displayText || '已整理可执行操作：';
       updateAssistantMsg({
         content: finalDisplay,
         status: 'done',
-        actions: parsed.actions.length > 0 ? parsed.actions : undefined,
+        actions: parsedActionsObj.actions.length > 0 ? parsedActionsObj.actions : undefined,
+        choices: parsedChoicesObj.choicePrompt ?? undefined,
         fieldCandidates:
           parsedField && parsedField.candidates.length > 0 ? parsedField.candidates : undefined,
       });
       set({ assistantStreamingThreadKey: null });
       if (!isFieldMode) persistState(get);
-      if (actionsEnabledForTurn && parsed.actions.length > 0 && get().assistantAutoExecute) {
+      if (actionsEnabledForTurn && parsedActionsObj.actions.length > 0 && get().assistantAutoExecute) {
         get().executeAssistantMessageActions(threadKey, assistantMsgId);
       }
     } finally {
